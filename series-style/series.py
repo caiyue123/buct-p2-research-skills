@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import re
 import xml.etree.ElementTree as ET
+from source_rules import Sources, verify_output
 
 SVG="http://www.w3.org/2000/svg"
 ET.register_namespace("",SVG)
@@ -61,7 +62,7 @@ def tree(path):
 
 def view(root):
     v=list(map(float,re.split(r"[\s,]+",root.get("viewBox","").strip())))
-    if len(v)!=4 or min(v[2:])<=0:
+    if len(v)!=4 or not all(map(math.isfinite,v)) or min(v[2:])<=0:
         raise ValueError("positive viewBox required")
     return v
 
@@ -122,17 +123,31 @@ def place(node,source,prefix,box):
     node[:]=[wrapper]
 
 
-def render(svg,png,allow_blank=False):
+def node_render(pairs,zoom=2):
+    # One process loads fonts once for all independent visibility probes of a figure.
+    import subprocess
+    js="""const {Resvg}=require('@resvg/resvg-js'),fs=require('fs');
+    const {zoom,paths}=JSON.parse(fs.readFileSync(0,'utf8'));
+    for (const [source,out] of paths) {
+      const doc=new Resvg(fs.readFileSync(source),{fitTo:{mode:'zoom',value:zoom}});
+      fs.writeFileSync(out,doc.render().asPng());
+    }"""
+    subprocess.run(["node","-e",js],input=json.dumps(dict(zoom=zoom,paths=[[str(a),str(b)] for a,b in pairs])),
+                   encoding="utf8",check=True,timeout=75)
+
+
+def render(svg,png,allow_blank=False,zoom=2):
     import subprocess,shutil
+    if not 0<zoom<math.inf:
+        raise ValueError("invalid rendering scale")
     try:
         import cairosvg
     except (ImportError,OSError):
         if shutil.which("inkscape"):
-            subprocess.run(["inkscape",str(svg),"--export-dpi=192","--export-filename="+str(png)],check=True,timeout=45)
+            subprocess.run(["inkscape",str(svg),"--export-dpi="+str(96*zoom),"--export-filename="+str(png)],check=True,timeout=45)
             engine="Inkscape"
         elif shutil.which("node") and subprocess.run(["node","-e","require.resolve('@resvg/resvg-js')"],capture_output=True).returncode==0:
-            js="const {Resvg}=require('@resvg/resvg-js'),fs=require('fs');const doc=new Resvg(fs.readFileSync(process.argv[1]),{fitTo:{mode:'zoom',value:2}});fs.writeFileSync(process.argv[2],doc.render().asPng())"
-            subprocess.run(["node","-e",js,str(svg),str(png)],check=True,timeout=45)
+            node_render([(svg,png)],zoom)
             engine="resvg-js"
         else:
             if "marker" in svg.read_text(encoding="utf-8"):
@@ -142,15 +157,16 @@ def render(svg,png,allow_blank=False):
             except ImportError:
                 import fitz
             with fitz.open(stream=svg.read_bytes(),filetype="svg") as doc:
-                doc[0].get_pixmap(matrix=fitz.Matrix(2,2),alpha=False).save(png)
+                doc[0].get_pixmap(matrix=fitz.Matrix(zoom,zoom),alpha=False).save(png)
             engine="MuPDF"
     else:
-        cairosvg.svg2png(url=str(svg),write_to=str(png),scale=2)
+        cairosvg.svg2png(url=str(svg),write_to=str(png),scale=zoom)
         engine="CairoSVG"
     from PIL import Image
     with Image.open(png) as im:
         im.load()
-        if not allow_blank and all(a==b for a,b in im.convert("RGB").getextrema()):
+        white=Image.alpha_composite(Image.new("RGBA",im.size,"white"),im.convert("RGBA"))
+        if not allow_blank and all(a==b for a,b in white.getextrema()):
             raise ValueError("empty preview")
         return dict(engine=engine,size=im.size,sha256=digest(png))
 
@@ -169,11 +185,15 @@ def role_paint(node,values,deep=False):
             subset={k:v for k,v in values.items() if k.startswith("stroke")}
         else:
             subset={k:v for k,v in values.items() if k=="fill" or k.startswith("stroke")}
+        # A fill patch inside a multishape surface must not acquire its own outline.
+        if deep and len(direct)>1 and (child.get("stroke")=="none" or
+                re.search(r"(?:^|;)\s*stroke\s*:\s*none\s*(?:;|$)",child.get("style",""))):
+            subset={k:v for k,v in subset.items() if not k.startswith("stroke")}
         if subset:
             paint(child,subset)
 
 
-def ink_bounds(svg,png,figure):
+def ink_bounds(svg,png,figure,engine=None):
     """Compare actual rendered ink with and without each authorized element."""
     import tempfile
     from PIL import Image,ImageChops,ImageColor
@@ -209,33 +229,92 @@ def ink_bounds(svg,png,figure):
             frames[label]=[x,y,fw,fh]
         except (ValueError,TypeError,KeyError):
             pass
-    swatches=figure.get("visible_colors",{})
+    solids=figure.get("solid_fills",{})
+    swatches={**figure.get("visible_colors",{}),**solids}
     if frames and (abs(sx-sy)>0.01*max(sx,sy) or root.get("preserveAspectRatio","xMidYMid")=="none"):
         raise ValueError("verify preview scale and letterboxing before ink checks")
-    required=sorted(set(figure.get("slots",{}))|set(figure.get("terms",{}))|set(frames)|set(swatches))
+    labels={i for ids in figure.get("roles",{}).values() for i in ids if local(nodes[i].tag)=="text"}
+    required=sorted(set(figure.get("slots",{}))|set(figure.get("terms",{}))|set(frames)|set(swatches)|labels)
     results={}
+    # A valid URL and endpoints alone do not prove that the arrowhead was painted.
+    probes=[(key,"object") for key in required]
+    for key in figure.get("edge_checks",{}):
+        probes.extend([(key,"tip"),(key,"shaft")])
+    clips={}
+    for key in required:
+        node=nodes[key]
+        if key not in figure.get("slots",{}) and local(node.tag) not in ("text","tspan"):
+            continue
+        ancestors=[]
+        while node is not None:
+            if (node.get("clip-path") or node.get("mask")
+                    or re.search(r"(?:^|;)\s*(?:clip-path|mask)\s*:",node.get("style",""))):
+                ancestors.append(node)
+            node=parents.get(node)
+        if ancestors:
+            clips[key]=ancestors
+            probes.extend([(key,"unclipped"),(key,"unclipped_hidden")])
+    def suppress(node,prop):
+        node.set("style",node.get("style","").rstrip(";")+";"+prop+":none")
+        node.set(prop,"none")
+    def white(im):
+        return Image.alpha_composite(Image.new("RGBA",im.size,"white"),im.convert("RGBA")).convert("RGB")
+    paper=white(original)
     with tempfile.TemporaryDirectory() as tmp:
-        test=Path(tmp)/"probe.svg"
-        out=Path(tmp)/"probe.png"
-        for key in required:
+        paths=[]
+        for i,(key,mode) in enumerate(probes):
+            test=Path(tmp)/f"{i}.svg"
+            out=Path(tmp)/f"{i}.png"
+            paths.append((test,out))
             node=nodes[key]
-            attrs=dict(node.attrib)
+            reset={e:dict(e.attrib) for e in [node]+clips.get(key,[])}
             try:
-                node.set("style",node.get("style","").rstrip(";")+";display:none")
-                node.set("display","none")
-                ET.ElementTree(root).write(test,encoding="utf8")
-                render(test,out,allow_blank=True)
+                if mode.startswith("unclipped"):
+                    for ancestor in clips[key]:
+                        suppress(ancestor,"clip-path")
+                        suppress(ancestor,"mask")
+                if mode!="unclipped":
+                    suppress(node,"marker-end" if mode=="tip" else "display")
+                ET.ElementTree(root).write(test,encoding="utf-8")
             finally:
-                node.attrib.clear()
-                node.attrib.update(attrs)
+                for e,attrs in reset.items():
+                    e.attrib.clear()
+                    e.attrib.update(attrs)
+        if paths and engine=="resvg-js":
+            node_render(paths)
+        else:
+            for test,out in paths:
+                render(test,out,allow_blank=True)
+        for (key,mode),(_,out) in zip(probes,paths):
             with Image.open(out) as alt:
-                other=alt.convert("RGBA")
-            def white(im):
-                return Image.alpha_composite(Image.new("RGBA",im.size,"white"),im).convert("RGB")
-            delta=ImageChops.difference(white(original),white(other))
+                other=white(alt)
+            if mode=="unclipped":
+                full=other
+                continue
+            ref=bare if mode=="shaft" else full if mode=="unclipped_hidden" else paper
+            delta=ImageChops.difference(ref,other)
             a,b,c=delta.split()
             mask=ImageChops.lighter(ImageChops.lighter(a,b),c).point(lambda v: 255 if v>3 else 0)
             bbox=mask.getbbox()
+            if mode=="unclipped_hidden":
+                # Both passes remove ancestor clips, so unrelated siblings cancel.
+                total=mask.histogram()[255]
+                lost=total-results[key]["pixels"]
+                if lost>max(4,0.02*total):
+                    raise ValueError(f"{key}: clip or mask hides {lost}/{total} required ink pixels")
+                results[key]["unclipped_pixels"]=total
+                continue
+            if mode=="tip":
+                if not bbox:
+                    raise ValueError(f"{key}: end marker has no visible contribution")
+                bare=other
+                results.setdefault(key,{})["end_marker"]={"pixels":mask.histogram()[255],"ink_bounds_px":bbox}
+                continue
+            if mode=="shaft":
+                if not bbox:
+                    raise ValueError(f"{key}: shaft has no visible contribution")
+                results[key]["shaft"]={"pixels":mask.histogram()[255],"ink_bounds_px":bbox}
+                continue
             if not bbox:
                 raise ValueError(f"{key}: no visible contribution, check opacity, clipping and occlusion")
             entry={"pixels":mask.histogram()[255],"ink_bounds_px":bbox}
@@ -248,7 +327,7 @@ def ink_bounds(svg,png,figure):
                     raise ValueError(f"{key}: ink outside approved frame {bbox} vs {lim}")
             if key in swatches:
                 rgb=ImageColor.getrgb(swatches[key])
-                pix=white(original).crop(bbox)
+                pix=paper.crop(bbox)
                 diff=ImageChops.difference(pix,Image.new("RGB",pix.size,rgb))
                 a,b,c=diff.split()
                 within=ImageChops.lighter(ImageChops.lighter(a,b),c).point(lambda v: 255 if v<6 else 0)
@@ -256,6 +335,12 @@ def ink_bounds(svg,png,figure):
                 if count<min(3,entry["pixels"]):
                     raise ValueError(key+": expected rendered colour absent")
                 entry["matched_pixels"]=count
+                if key in solids:
+                    ratio=count/entry["pixels"]
+                    threshold=float(figure.get("solid_minimum",{}).get(key,0.80))
+                    if not 0<threshold<=1 or ratio<threshold:
+                        raise ValueError(f"{key}: solid fill coverage {ratio:.2%}, need {threshold:.2%}; inspect nested fills or outline")
+                    entry.update(fill_fraction=round(ratio,5),minimum=threshold)
             results[key]=entry
     return results
 
@@ -313,6 +398,57 @@ def check_stage_roles(plan,f):
             raise ValueError("incorrect asset for semantic stage "+str(stage)+" at "+ident)
 
 
+def endpoints(node):
+    if local(node.tag)=="line":
+        return [tuple(float(node.get(q+i,"0")) for q in "xy") for i in ("1","2")]
+    if local(node.tag)=="path":
+        m=re.fullmatch(r"\s*M\s*([-.+\d]+)[,\s]+([-.+\d]+)\s*([LHV])\s*([-.+\d]+)(?:[,\s]+([-.+\d]+))?\s*",node.get("d",""))
+        if m and (m[3]=="L")==(m[5] is not None):
+            start=float(m[1]),float(m[2])
+            end={"H":(float(m[4]),start[1]),"V":(start[0],float(m[4])),
+                 "L":(float(m[4]),float(m[5] or 0))}[m[3]]
+            return start,end
+
+
+def triangle_direction(marker,start,end,ident):
+    """Only infer an axis from a single symmetric triangle with an unambiguous apex."""
+    if len(marker)!=1 or marker[0].get("transform") or marker.get("transform"):
+        return "review"
+    shape=marker[0]
+    if local(shape.tag)=="path":
+        data=shape.get("d","").strip()
+        if not re.fullmatch(r"M[-+.,\s\dL]+[zZ]?",data):
+            return "review"
+        data=re.sub("[MLzZ]"," ",data)
+    elif local(shape.tag)=="polygon":
+        data=shape.get("points","")
+    else:
+        return "review"
+    coords=list(map(float,re.split(r"[,\s]+",data.strip())))
+    if len(coords)!=6:
+        return "review"
+    pts=list(zip(coords[::2],coords[1::2]))
+    axes=[]
+    for i,tip in enumerate(pts):
+        a,b=pts[i-1],pts[i-2]
+        if math.isclose(math.dist(a,tip),math.dist(b,tip)) and a!=b:
+            axes.append(math.atan2(2*tip[1]-a[1]-b[1],2*tip[0]-a[0]-b[0]))
+    if len(axes)!=1:
+        return "review"
+    theta=math.atan2(end[1]-start[1],end[0]-start[0])
+    orient=marker.get("orient","0").strip()
+    if orient in ("auto","auto-start-reverse"):
+        angle=theta
+    else:
+        try:
+            angle=math.radians(float(orient.removesuffix("deg")))
+        except ValueError:
+            return "review"
+    if math.cos(angle+axes[0]-theta)<0.99:
+        raise ValueError(ident+": triangular marker points away from the connector direction")
+    return "aligned"
+
+
 def edge_audit(figure,idx):
     # Optional independent geometry for untransformed straight connectors in the edge frame.
     result={}
@@ -322,29 +458,53 @@ def edge_audit(figure,idx):
         node=idx[ident]
         if node.get("transform"):
             raise ValueError("flatten connector transforms first")
-        if local(node.tag)=="line":
-            start,end=[tuple(float(node.get(q+i,"0")) for q in "xy") for i in ("1","2")]
-        elif local(node.tag)=="path":
-            m=re.fullmatch(r"\s*M\s*([-.+\d]+)[,\s]+([-.+\d]+)\s*([LHV])\s*([-.+\d]+)(?:[,\s]+([-.+\d]+))?\s*",node.get("d",""))
-            if not m or (m[3]=="L")!=(m[5] is not None):
-                raise ValueError("supply a single straight M-L, M-H or M-V edge")
-            start=float(m[1]),float(m[2])
-            end={"H":(float(m[4]),start[1]),"V":(start[0],float(m[4])),
-                 "L":(float(m[4]),float(m[5] or 0))}[m[3]]
-        else:
-            raise ValueError("unsupported edge geometry")
-        if node.get("marker-start") or not (node.get("marker-end") or "").startswith("url(#"):
+        pts=endpoints(node)
+        if not pts:
+            raise ValueError("supply a single straight M-L, M-H or M-V edge")
+        start,end=pts
+        ref=re.fullmatch(r"""url\(\s*['"]?#([^)'"\s]+)['"]?\s*\)""",node.get("marker-end","").strip())
+        if node.get("marker-start") or not ref or ref[1] not in idx or local(idx[ref[1]].tag)!="marker":
             raise ValueError("expected a directed end marker at "+ident)
         tolerance=float(link.get("tolerance",2))
         if not 0<=tolerance<math.inf:raise ValueError("bad connector tolerance")
         errors=[math.dist(start,link["start"]),math.dist(end,link["end"])]
         if start==end or not all(x<=tolerance for x in errors):
             raise ValueError("connector direction or endpoint changed at "+ident)
-        result[ident]=dict(start=start,end=end,error=errors)
+        marker=idx[ref[1]]
+        result[ident]=dict(start=start,end=end,error=errors,direction=triangle_direction(marker,start,end,ident))
     return result
 
 
+def revision_scope(plan,base):
+    """A replacement is scoped to one run and same-name entries of an approved series."""
+    allowed=plan.get("replace_figures",[])
+    if "replace_figures" in plan:
+        if plan.get("lock_retained") is not True:
+            raise ValueError("replace_figures requires lock_retained=true")
+        if (not isinstance(allowed,list) or not allowed
+                or not all(isinstance(n,str) and n for n in allowed) or len(set(allowed))!=len(allowed)):
+            raise ValueError("replace_figures must list distinct figure names")
+    if not plan.get("lock_retained"):
+        return {},set()
+    if not plan.get("reference_rules"):
+        raise ValueError("retained figures need an independent reference")
+    prior=json.loads((base/plan["reference_rules"]).read_text("utf-8-sig"))
+    keep=prior.get("retained",{})
+    if not keep or sign_rules(keep)!=prior.get("retained_sha256"):
+        raise ValueError("incomplete approved figure manifest")
+    names={f["name"] for f in plan["figures"]}
+    if set(keep)-names:
+        raise ValueError("retained SVG changed or missing: "+", ".join(sorted(set(keep)-names)))
+    if set(allowed)-set(keep):
+        raise ValueError("unknown replacement: "+", ".join(sorted(set(allowed)-set(keep))))
+    if allowed and names!=set(keep):
+        raise ValueError("separate additions from a replacement-only run")
+    return keep,set(allowed)
+
+
 def apply(plan,base,out):
+    plan=copy.deepcopy(plan)
+    base=Path(base).resolve()
     if len(plan["figures"])<2:
         raise ValueError("provide the series including a retained reference")
     if len({f["name"].casefold() for f in plan["figures"]})!=len(plan["figures"]):
@@ -361,6 +521,8 @@ def apply(plan,base,out):
     if "asset_sha256" in plan and pins!=plan["asset_sha256"]:
         raise ValueError("asset set or file content changed since approval")
     contract=verify_rules(plan,base,pins)
+    keep,replacing=revision_scope(plan,base)
+    sources=Sources.discover(base,plan)
     report=[]
     for f in plan["figures"]:
         check_stage_roles(plan,f)
@@ -369,6 +531,7 @@ def apply(plan,base,out):
             raise ValueError("simple output stem required")
         source=base/f["source"]
         root,idx=tree(source)
+        expected=sources.expect(f,root,idx,plan,base,pins)
         candidate=base/f.get("candidate",f["source"])
         other,second=tree(candidate)
         if view(root)!=view(other):
@@ -440,29 +603,42 @@ def apply(plan,base,out):
                     raise ValueError("style mismatch "+ident)
         entry=dict(name=name,edge_checks=edge_audit(f,final),rules_sha256=contract["sha256"],source=digest(source),candidate=digest(candidate),svg=digest(svg),viewBox=view(root),
                    nodes=f["nodes"],edges=f["edges"],roles=roles,slots=slots,terms=changes)
+        if keep:
+            if name in keep and name not in replacing and entry["svg"]!=keep[name]:
+                raise ValueError("retained SVG changed or missing: "+name)
+            entry["revision"]={"role":"replacement" if name in replacing else "retained" if name in keep else "addition",
+                               "prior_svg":keep.get(name),"changed":entry["svg"]!=keep.get(name)}
+        entry["source_checks"]=verify_output(expected,final,place,fingerprint)
         if plan.get("preview",True):
             entry["preview"]=render(svg,out/(name+".png"))
-            entry["ink"]=ink_bounds(svg,out/(name+".png"),f)
+            entry["ink"]=ink_bounds(svg,out/(name+".png"),f,entry["preview"]["engine"])
+            for key,other_key in f.get("separate",[]):
+                a,b=(entry["ink"][k]["ink_bounds_px"] for k in (key,other_key))
+                if min(a[2],b[2])>max(a[0],b[0]) and min(a[3],b[3])>max(a[1],b[1]):
+                    raise ValueError(f"check overlapping ink bounds: {key}, {other_key}")
         else:
             entry["ink"]=None
         report.append(entry)
+    sources.finish()
     reuse=copy.deepcopy(plan)
+    reuse.pop("model_review",None)
+    if sources.files:
+        reuse["source_sha256"]=sources.hashes
     reuse["asset_sha256"]=pins
     reuse["baseline_sha256"]=contract["sha256"]
     contract["retained"]={entry["name"]:entry["svg"] for entry in report}
     contract["retained_sha256"]=sign_rules(contract["retained"])
     if plan.get("lock_retained"):
-        if not plan.get("reference_rules"):raise ValueError("retained figures need an independent reference")
-        prior=json.loads((base/plan["reference_rules"]).read_text("utf-8-sig"))
-        keep=prior.get("retained",{})
-        if not keep or sign_rules(keep)!=prior.get("retained_sha256"):
-            raise ValueError("incomplete approved figure manifest")
-        drift=[name for name,v in keep.items() if contract["retained"].get(name)!=v]
-        if drift:raise ValueError("retained SVG changed or missing: "+", ".join(drift))
+        # The next run starts from this output pair only after the user accepts it.
+        reuse.pop("replace_figures",None)
+        reuse["reference_rules"]="rules.json"
     save(out/"rules.json",contract)
     for f in reuse["figures"]:
         f["expected_assets"]={k:v["asset"] for k,v in f.get("slots",{}).items()}
     save(out/"reuse.json",reuse)
+    for entry in report:
+        entry["reuse_sha256"]=digest(out/"reuse.json")
+        entry["rules_file_sha256"]=digest(out/"rules.json")
     save(out/"audit.json",report)
     return report
 
@@ -473,4 +649,8 @@ if __name__=="__main__":
     p.add_argument("out",type=Path)
     a=p.parse_args()
     result=apply(json.loads(a.plan.read_text(encoding="utf-8-sig")),a.plan.parent,a.out)
+    for row in result:
+        model=row["source_checks"]["model_review"]
+        if model and model["check_canvas"]:
+            print("REVIEW",row["name"],"model aspect differs from viewBox; inspect margins/crop and preserve the source canvas")
     print("see audit.json for structural and rendered coverage:",[r["name"] for r in result])

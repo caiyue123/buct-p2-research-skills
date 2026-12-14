@@ -30,7 +30,104 @@ def load(p):
                       parse_constant=finite,parse_float=finite)
 
 
-def check(case_file,root):
+def pair_check(root,result,explicit=None):
+    """Compare actual SVG content against the delivered PNG; metadata alone is insufficient."""
+    from tempfile import TemporaryDirectory
+    pairs=set()
+    referenced={".svg":set(),".png":set()}
+    def collect(x):
+        if isinstance(x,dict):
+            sv=[v for v in x.values() if isinstance(v,str) and v.lower().endswith(".svg")]
+            pn=[v for v in x.values() if isinstance(v,str) and v.lower().endswith(".png")]
+            if len(sv)==len(pn)==1:
+                pairs.add((sv[0],pn[0]))
+            for child in x.values(): collect(child)
+        elif isinstance(x,list):
+            for child in x: collect(child)
+        elif isinstance(x,str) and x.lower().endswith((".svg",".png")):
+            referenced[Path(x).suffix.lower()].add(x)
+    collect(result)
+    for svg in referenced[".svg"]:
+        same=[p for p in referenced[".png"] if Path(p).with_suffix("")==Path(svg).with_suffix("")]
+        if len(same)==1:
+            pairs.add((svg,same[0]))
+    if explicit is not None:
+        pairs.update((p["svg"],p["png"]) for p in explicit)
+    paired={a for a,b in pairs}|{b for a,b in pairs}
+    missing=sorted((referenced[".svg"]|referenced[".png"])-paired)
+    if not pairs:
+        return [],missing
+    from PIL import Image,ImageChops
+    import series
+    checked=[]
+    root=root.resolve()
+    with TemporaryDirectory() as tmp:
+        ref=Path(tmp)/"proof.png"
+        for a,b in sorted(pairs):
+            svg,png=(root/a).resolve(),(root/b).resolve()
+            if not all(x.is_relative_to(root) and x.is_file() for x in [svg,png]):
+                raise ValueError(f"missing or outside delivery: {a}, {b}")
+            series.tree(svg)
+            meta=series.render(svg,ref)
+            with Image.open(ref) as proof,Image.open(png) as observed:
+                if observed.format!="PNG":
+                    raise ValueError("expected PNG "+b)
+                if abs(observed.width*proof.height-observed.height*proof.width)>max(proof.size):
+                    raise ValueError(f"preview orientation/aspect mismatch for {a}: {b}")
+                def white(im):
+                    return Image.alpha_composite(Image.new("RGBA",im.size,"white"),im.convert("RGBA")).convert("RGB")
+                actual=white(observed)
+                expected=white(proof)
+                if actual.size!=expected.size:
+                    scaled=Path(tmp)/"scaled.png"
+                    series.render(svg,scaled,zoom=2*observed.width/proof.width)
+                    with Image.open(scaled) as im:
+                        expected=white(im)
+                    if actual.size!=expected.size:
+                        raise ValueError(f"cannot reproduce exact preview dimensions for {a}: {b}")
+                delta=ImageChops.difference(actual,expected)
+                if delta.getbbox():
+                    raise ValueError(f"preview pixels differ for {a}: {b}; regenerate from final SVG with the same renderer and zoom")
+                checked.append(dict(svg=a,png=b,size=actual.size,engine=meta["engine"],equal_pixels=True))
+    return checked,missing
+
+
+def audit_files(root,fingerprints,comparisons,audit,pairs):
+    rows=load(audit)
+    if not isinstance(rows,list) or not rows:
+        raise ValueError("empty source audit")
+    expected={r["name"]:r["svg"] for r in rows}
+    if len(expected)!=len(rows):
+        raise ValueError("duplicate source figure in audit")
+    aliases={(root/p["svg"]).resolve():p["name"] for p in pairs or [] if "name" in p}
+    wanted={"reuse.json":"reuse_sha256","rules.json":"rules_file_sha256"}
+    matched=set()
+    candidates={(root/p).resolve() for p in fingerprints}
+    candidates.update((root/c["svg"]).resolve() for c in comparisons)
+    for path in candidates:
+        if path.suffix.lower()==".svg":
+            name=aliases.get(path,path.stem)
+            if name in matched or expected.get(name)!=hashlib.sha256(path.read_bytes()).hexdigest():
+                raise ValueError("SVG differs from original run or is duplicated: "+path.name)
+            matched.add(name)
+        key=wanted.get(path.name)
+        if path.suffix.lower()==".json" and not key:
+            blob=load(path)
+            if isinstance(blob,dict):
+                if {"baseline_sha256","figures","styles"}<=blob.keys():
+                    key="reuse_sha256"
+                elif {"rules","sha256","retained"}<=blob.keys():
+                    key="rules_file_sha256"
+        if key:
+            actual=hashlib.sha256(path.read_bytes()).hexdigest()
+            if any(row.get(key)!=actual for row in rows):
+                raise ValueError("configuration differs from original run: "+path.name)
+    if matched!=set(expected):
+        raise ValueError("missing audited figures: "+str(sorted(set(expected)-matched)))
+    return sorted(matched)
+
+
+def check(case_file,root,pairs=None,audit=None):
     case=load(case_file)
     result=load(root/"result.json")
     if not isinstance(result,dict) or result.get("case_id")!=case["case_id"]:
@@ -170,6 +267,10 @@ def check(case_file,root):
                         rule=dict(rule,properties={})
                     fields(value,rule,loc+".")
                 elif kind=="array":
+                    if rule.get("uniqueItems") is True:
+                        distinct={json.dumps(x,sort_keys=True,ensure_ascii=False) for x in value}
+                        if len(distinct)!=len(value):
+                            errors.append("duplicate array item "+loc)
                     if not rule.get("minItems",0)<=len(value)<=rule.get("maxItems",math.inf):
                         errors.append("wrong array length "+loc)
                     if "items" in rule and isinstance(rule["items"],(str,dict)):
@@ -188,12 +289,19 @@ def check(case_file,root):
     fields(result,case["output_contract"],"")
     if errors:
         raise ValueError(" | ".join(errors))
-    return {"case_id":case["case_id"],"basic_checks":True,"manual_review":notes,"sha256":fingerprints}
+    comparisons,unpaired=pair_check(root,result,pairs)
+    audited=audit_files(root,fingerprints,comparisons,audit,pairs) if audit is not None else None
+    if unpaired:
+        notes.append("not compared as SVG/PNG pairs: "+", ".join(unpaired))
+    return {"case_id":case["case_id"],"basic_checks":True,"manual_review":notes,
+            "verified_previews":comparisons,"sha256":fingerprints,"audited_figures":audited}
 
 
 if __name__=="__main__":
     p=argparse.ArgumentParser()
     p.add_argument("case",type=Path)
     p.add_argument("root",type=Path)
+    p.add_argument("--pairs",type=Path,help='additional list of {"svg":path,"png":path} relative to output')
+    p.add_argument("--audit",type=Path,help="trusted audit.json for the complete unmodified series")
     a=p.parse_args()
-    print(json.dumps(check(a.case,a.root),ensure_ascii=False))
+    print(json.dumps(check(a.case,a.root,load(a.pairs) if a.pairs else None,a.audit),ensure_ascii=False))
