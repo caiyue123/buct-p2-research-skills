@@ -43,7 +43,10 @@ def check(plan_path,deck_path):
                 other=[k for k in locations if k!=t and number(k)==number(t)]
                 findings.append(dict(slide=i,object=ident,token=t,locations=locations.get(t,[]),
                                      check_units=sorted(other)))
-    return dict(matches=findings,unlocated=[v for v in findings if not v["locations"]],
+    from evidence import citations
+    checks=[dict(slide=i,**f) for i,(page,slide) in enumerate(zip(plan["pages"],pages),1)
+           for f in citations(page,slide)]
+    return dict(attribution=checks,conflicts=[a for a in checks if a["status"]=="conflict"],matches=findings,unlocated=[v for v in findings if not v["locations"]],
                 limit="Same token may refer to another condition. Check table headers, formulae, images, units and context manually.")
 
 

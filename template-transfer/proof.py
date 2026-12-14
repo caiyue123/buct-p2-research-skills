@@ -35,6 +35,10 @@ def inspect(plan,folder,base=None):
     pdf=folder/"presentation.pdf"
     ensure(sha(source)==audit["output_sha256"],"changed presentation, rebuild audit and export")
     ensure(pdf.read_bytes()[:5]==b"%PDF-","invalid PDF header")
+    import slide_guard
+    verify=slide_guard.package(source)
+    saved=load(folder/"package-check.json")
+    ensure(all(saved.get(k)==v for k,v in verify.items()),"package report is stale")
     pages=extract(pdf)
     slides=inventory(source)["pages"]
     ensure(len(slides)==len(pages)==plan["count"],"PDF page count mismatch")

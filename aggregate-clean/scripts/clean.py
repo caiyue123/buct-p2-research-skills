@@ -85,7 +85,37 @@ def number(x, rule):
     return d
 
 
-def convert(x, r, u):
+def source_dictionary(r):
+    """Optional decimal-equivalent sentinels scoped to the resolved *input* unit."""
+    declared=r.get("source_codes",{})
+    if not isinstance(declared,dict):
+        raise ValueError("source_codes must map units to decimal tokens and reasons")
+    if not declared:return {}
+    if not r.get("target"):raise ValueError("source_codes require a target unit")
+    allowed=set(r.get("units",{}))|{r["target"]}
+    if not set(declared)<=allowed:raise ValueError("unknown sentinel unit")
+    parsed={}
+    for unit,lookup in declared.items():
+        if not unit or not isinstance(lookup,dict) or not lookup:
+            raise ValueError("supply numeric codes and reasons for each source unit")
+        parsed[unit]={}
+        for token,reason in lookup.items():
+            if not isinstance(reason,str) or not reason.strip():raise ValueError("missing sentinel reason")
+            value=number(token,r)
+            if value in parsed[unit]:raise ValueError("ambiguous equivalent source codes")
+            parsed[unit][value]=(token,reason)
+    for token in r.get("missing",{}):
+        v=canonical(token.strip(),r)
+        for unit in ["",*sorted(allowed)]:
+            if unit and (not r.get("inline") or not v.endswith(unit)):continue
+            try:value=number(v[:-len(unit)] if unit else v,r)
+            except ValueError:continue
+            if any(value in d for d in parsed.values()):
+                raise ValueError("global missing conflicts with source_codes")
+    return parsed
+
+
+def convert(x, r, u, codes=None):
     target = r.get("target")
     conv = r.get("units",{})
     detail = {}
@@ -120,6 +150,11 @@ def convert(x, r, u):
         return "",u,["invalid_number"],detail
     flags = []
     if target:
+        detail["source_number"]=str(val)
+        if codes and val in codes.get(u,{}):
+            token,reason=codes[u][val]
+            detail.update(source_code=token,matched_before_conversion=True)
+            return "",u,["missing:"+reason],detail
         with localcontext() as ctx:
             ctx.prec = 1200
             ctx.traps[Inexact] = True
@@ -145,6 +180,111 @@ def classify(x, r):
     if r.get("censor",True) and re.match(r"^\s*(?:[<>≤≥]|[Ll][Oo][DdQq]\b)", x):
         return "censored"
     return None
+
+
+def review_close(plan,actual,data,values,header):
+    """Single-link candidates for review only. Never merge on distance."""
+    spec=plan.get("near_review")
+    if spec is None:return []
+    col=spec["field"]
+    keys=spec["within"]
+    if col not in values or not isinstance(keys,list) or not keys or set(keys)-set(header) or col in keys or not spec.get("basis"):
+        raise ValueError("near_review needs a measurement, blocking columns and an approved rationale")
+    measure=values[col]
+    if measure.get("by") and measure["by"] not in keys:raise ValueError("block by metric before measuring distance")
+    if measure.get("unit") and measure["unit"] not in keys:raise ValueError("block by final unit before measuring distance")
+    tol=number(str(spec["absolute"]),{})
+    if tol<0:raise ValueError("negative tolerance")
+    pool=defaultdict(list)
+    for item in data:
+        if item.get("omit"):continue
+        i=item["output_record"]
+        row=actual[i-2]
+        key=tuple(row[f] for f in keys)
+        if not row[col] or any(not k.strip() for k in key):continue
+        if any(reason.startswith(f+":") for f in keys+[col] for reason in item["issues"]):continue
+        pool[key].append((Decimal(row[col]),i))
+    result=[]
+    with localcontext() as ctx:
+        ctx.prec=6000
+        ctx.traps[Inexact]=True
+        for key,records in pool.items():
+            records.sort()
+            for j,(x,a) in enumerate(records):
+                for k in range(j+1,len(records)):
+                    y,b=records[k]
+                    if y-x>tol:break
+                    if len(result)>=10000:raise ValueError("narrow near_review blocks before more than 10000 candidate pairs")
+                    result.append(dict(field=col,block=dict(zip(keys,key)),output_records=[a,b],
+                                       gap=str(y-x),basis=spec["basis"],action="review only"))
+    return result
+
+
+def reconcile(plan,data,events,actual,values,header,out,summary):
+    rowmap={(x["src"],x["record"]):x for x in data}
+    bycell={(x["src"],x["record"],x["field"]):x for x in events}
+    checks=[]
+    for check in plan.get("checkpoints",[]):
+        key=(check["source"],check["record"])
+        field=check["field"]
+        if key not in rowmap or field not in header or not check.get("basis") or not isinstance(check["expected"],str):
+            raise ValueError("invalid checkpoint reference, basis or expected string")
+        link=rowmap[key]
+        target=actual[link["output_record"]-2]
+        event=bycell.get((*key,field),{})
+        found=target[field]
+        same=found==check["expected"]
+        if not same and field in values and found and check["expected"]:
+            same=Decimal(found)==number(check["expected"],{})
+        if "reason" in check:same=same and check["reason"] in event.get("rules",[])
+        if "unit" in check:
+            unit_col=values.get(field,{}).get("unit")
+            same=same and bool(unit_col) and target[unit_col]==check["unit"]
+        checks.append(dict(check=check,output_record=link["output_record"],observed=found,passed=bool(same)))
+    dump(out/"checkpoints.json",checks)
+    if any(not c["passed"] for c in checks):raise ValueError("dictionary checkpoint mismatch, see checkpoints.json")
+    profiles=defaultdict(Counter)
+    reasons=Counter()
+    for item in events:
+        if item["field"] not in values:continue
+        v=item["evidence"]
+        key=(item["src"],item["field"],v.get("metric"),v.get("source_unit") or v.get("raw_unit") or "")
+        row=rowmap[item["src"],item["record"]]
+        counter=profiles[key]
+        counter["input"]+=1
+        if row.get("omit"):counter["merged"]+=1
+        elif not item["value"]:
+            counter["empty"]+=1
+            reasons[item["rules"][-1]]+=1
+        else:
+            counter["numeric"]+=1
+            if Decimal(item["value"])==0:counter["zero"]+=1
+    records=[]
+    for (source,field,metric,unit),q in profiles.items():
+        if q["input"]!=q["merged"]+q["empty"]+q["numeric"]:raise ValueError("bad profile")
+        records.append(dict(source=source,field=field,metric=metric or "",source_unit=unit,
+                            **{k:q[k] for k in ["input","merged","empty","numeric","zero"]}))
+    for field in values:
+        part=[a for a in records if a["field"]==field]
+        if (sum(a["numeric"]+a["empty"] for a in part)!=len(actual)
+              or sum(a["empty"] for a in part)!=summary["fields"][field]["output_empty"]
+              or sum(a["zero"] for a in part)!=summary["fields"][field]["output_zero"]):
+            raise ValueError("profiles do not match output")
+    save(out/"profiles.csv",["source","field","metric","source_unit","input","merged","empty","numeric","zero"],records)
+    close=review_close(plan,actual,data,values,header)
+    dump(out/"near-review.json",close)
+    summary.update(checkpoints_passed=len(checks),near_review_pairs=len(close),retained_empty_reasons=dict(reasons))
+    lines=["# 清洗核对",f"依据为 {plan['basis']}",f"输入 {len(data)} 行，合并 {summary['omitted']} 行，输出 {len(actual)} 行。",
+          f"有疑点的输入行共 {summary['review_input_rows']} 行。同键冲突 {summary['conflict_groups']} 组。近似候选 {len(close)} 对，仅供核查。",
+          f"独立预期检查通过 {len(checks)} 项。" if checks else "本次未提供独立预期值，复算仅能验证执行一致性。",
+          "## 交付表中的数值列"]
+    for f in values:
+        a=summary["fields"][f]
+        lines.append(f"- {f} 有效数值 {len(actual)-a['output_empty']} 个，含零 {a['output_zero']} 个，空白 {a['output_empty']} 个。")
+    lines.extend(["## 输出空白的原因（按测量单元格计）",", ".join(f"{k} × {v}" for k,v in reasons.items()) or "无",
+                  "## 复核路径","先查 profiles.csv 各来源和单位的收支，再由 rows.json 的 output_record 返回原表。"
+                  "查阅 cells.json 的原值和规则，分别核对 duplicates.json 与 near-review.json。"])
+    (out/"quality.md").write_text("\n\n".join(lines)+"\n",encoding="utf8")
 
 
 def process(plan, base, out):
@@ -181,6 +321,14 @@ def process(plan, base, out):
             if spec["unit"] in units:
                 raise ValueError("shared unit column: split into independent measures in adapter")
             units[spec["unit"]] = f
+    codebook={}
+    for k,spec in values.items():
+        options=spec["rules"] if spec.get("by") else {None:{}}
+        for metric,option in options.items():
+            merged=dict(spec,**option)
+            if merged.get("source_codes") and merged.get("map"):
+                raise ValueError("do not remap measurement literals before scoped codes")
+            codebook[k,metric]=source_dictionary(merged)
     required = set(keys)|set(cols)|set(values)|reserved|set(units)
     if required-set(header) or (set(values)&(reserved|set(units))):
         raise ValueError(f"check column mapping: missing {sorted(required-set(header))}")
@@ -245,7 +393,7 @@ def process(plan, base, out):
             elif uc and not r.get("target"):
                 raise ValueError(f"unit field requires target rule: {k}")
             else:
-                val, new_u, flags, info = convert(x,r,u)
+                val, new_u, flags, info = convert(x,r,u,codebook[k,metric])
                 clean[k]=val
                 if val:
                     numeric.add(k)
@@ -342,6 +490,7 @@ def process(plan, base, out):
                          duplicate_groups=len(duplicates),conflict_groups=sum(g["kind"]=="conflict" for g in duplicates),
                          empty_input=not bool(data),unchecked_columns=sorted(set(header)-set(cols)-set(values)-set(units)),
                          fields=quality)
+    reconcile(plan,data,events,actual,values,header,out,quality_summary)
     dump(out/"quality.json",quality_summary)
     return quality_summary
 

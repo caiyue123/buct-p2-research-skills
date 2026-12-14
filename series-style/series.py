@@ -122,7 +122,7 @@ def place(node,source,prefix,box):
     node[:]=[wrapper]
 
 
-def render(svg,png):
+def render(svg,png,allow_blank=False):
     import subprocess,shutil
     try:
         import cairosvg
@@ -150,9 +150,198 @@ def render(svg,png):
     from PIL import Image
     with Image.open(png) as im:
         im.load()
-        if all(a==b for a,b in im.convert("RGB").getextrema()):
+        if not allow_blank and all(a==b for a,b in im.convert("RGB").getextrema()):
             raise ValueError("empty preview")
         return dict(engine=engine,size=im.size,sha256=digest(png))
+
+
+def role_paint(node,values,deep=False):
+    paint(node,values)
+    if local(node.tag)!="g":
+        return
+    shapes={"path","rect","circle","ellipse","polygon","polyline","line"}
+    # Only a single simple primitive, or an explicitly approved monochrome group.
+    direct=[e for e in node if local(e.tag) in shapes]
+    if not deep and (len(node)!=1 or len(direct)!=1):
+        return
+    for child in direct:
+        if local(child.tag)=="line":
+            subset={k:v for k,v in values.items() if k.startswith("stroke")}
+        else:
+            subset={k:v for k,v in values.items() if k=="fill" or k.startswith("stroke")}
+        if subset:
+            paint(child,subset)
+
+
+def ink_bounds(svg,png,figure):
+    """Compare actual rendered ink with and without each authorized element."""
+    import tempfile
+    from PIL import Image,ImageChops,ImageColor
+    root,nodes=tree(svg)
+    ox,oy,vw,vh=view(root)
+    with Image.open(png) as im:
+        original=im.convert("RGBA")
+    w,h=original.size
+    sx,sy=w/vw,h/vh
+    frames=dict(figure.get("ink_frames",{}))
+    # A safe automatic fallback is limited to a single immediate card and pure translations.
+    parents={child:e for e in root.iter() for child in e}
+    for label in figure.get("terms",{}):
+        if label in frames:
+            continue
+        group=parents.get(nodes[label])
+        if group is None or local(group.tag)!="g":continue
+        cards=[e for e in group if local(e.tag)=="rect"]
+        if len(cards)!=1 or cards[0].get("transform"):continue
+        card=cards[0]
+        try:
+            x,y=float(card.get("x",0)),float(card.get("y",0))
+            fw,fh=float(card.get("width")),float(card.get("height"))
+            while group is not root:
+                if local(group.tag)!="g":raise ValueError
+                transform=group.get("transform","").strip()
+                if transform:
+                    m=re.fullmatch(r"translate\(\s*([-+.\d]+)(?:[ ,]+([-+.\d]+))?\s*\)",transform)
+                    if not m:raise ValueError
+                    x+=float(m[1])
+                    y+=float(m[2] or "0")
+                group=parents[group]
+            frames[label]=[x,y,fw,fh]
+        except (ValueError,TypeError,KeyError):
+            pass
+    swatches=figure.get("visible_colors",{})
+    if frames and (abs(sx-sy)>0.01*max(sx,sy) or root.get("preserveAspectRatio","xMidYMid")=="none"):
+        raise ValueError("verify preview scale and letterboxing before ink checks")
+    required=sorted(set(figure.get("slots",{}))|set(figure.get("terms",{}))|set(frames)|set(swatches))
+    results={}
+    with tempfile.TemporaryDirectory() as tmp:
+        test=Path(tmp)/"probe.svg"
+        out=Path(tmp)/"probe.png"
+        for key in required:
+            node=nodes[key]
+            attrs=dict(node.attrib)
+            try:
+                node.set("style",node.get("style","").rstrip(";")+";display:none")
+                node.set("display","none")
+                ET.ElementTree(root).write(test,encoding="utf8")
+                render(test,out,allow_blank=True)
+            finally:
+                node.attrib.clear()
+                node.attrib.update(attrs)
+            with Image.open(out) as alt:
+                other=alt.convert("RGBA")
+            def white(im):
+                return Image.alpha_composite(Image.new("RGBA",im.size,"white"),im).convert("RGB")
+            delta=ImageChops.difference(white(original),white(other))
+            a,b,c=delta.split()
+            mask=ImageChops.lighter(ImageChops.lighter(a,b),c).point(lambda v: 255 if v>3 else 0)
+            bbox=mask.getbbox()
+            if not bbox:
+                raise ValueError(f"{key}: no visible contribution, check opacity, clipping and occlusion")
+            entry={"pixels":mask.histogram()[255],"ink_bounds_px":bbox}
+            if key in frames:
+                x,y,fw,fh=map(float,frames[key])
+                lim=[(x-ox)*sx,(y-oy)*sy,(x+fw-ox)*sx,(y+fh-oy)*sy]
+                if min(fw,fh)<=0 or any(not math.isfinite(v) for v in lim):
+                    raise ValueError("invalid frame")
+                if any(bbox[k]<lim[k]-1 for k in [0,1]) or any(bbox[k]>lim[k]+1 for k in [2,3]):
+                    raise ValueError(f"{key}: ink outside approved frame {bbox} vs {lim}")
+            if key in swatches:
+                rgb=ImageColor.getrgb(swatches[key])
+                pix=white(original).crop(bbox)
+                diff=ImageChops.difference(pix,Image.new("RGB",pix.size,rgb))
+                a,b,c=diff.split()
+                within=ImageChops.lighter(ImageChops.lighter(a,b),c).point(lambda v: 255 if v<6 else 0)
+                count=ImageChops.multiply(within,mask.crop(bbox)).histogram()[255]
+                if count<min(3,entry["pixels"]):
+                    raise ValueError(key+": expected rendered colour absent")
+                entry["matched_pixels"]=count
+            results[key]=entry
+    return results
+
+
+def wrap_term(node,rules,value):
+    lines=rules["lines"]
+    if (not lines or any(not t or not isinstance(t,str) for t in lines)
+            or value not in ("".join(lines)," ".join(lines))
+            or local(node.tag)!="text" or not node.get("x")):
+        raise ValueError("wrapping must retain the approved term and original x")
+    gap=float(rules["line_height"])
+    if not math.isfinite(gap) or gap<=0:
+        raise ValueError("invalid line height")
+    node.text=None
+    for i,line in enumerate(lines):
+        span=ET.SubElement(node,"{"+SVG+"}tspan",x=node.get("x"),dy=str(gap if i else -gap*(len(lines)-1)/2))
+        span.text=line+(" " if i+1<len(lines) and " ".join(lines)==value else "")
+
+
+def canonical_rules(plan,pins):
+    return dict(version=1,styles=plan["styles"],terms=plan.get("terms",{}),
+                asset_sha256=pins,stage_assets=plan.get("stage_assets",{}))
+
+
+def sign_rules(rules):
+    return hashlib.sha256(json.dumps(rules,sort_keys=True,ensure_ascii=False,
+                         separators=(",",":"),allow_nan=False).encode("utf8")).hexdigest()
+
+
+def verify_rules(plan,base,pins):
+    rules=canonical_rules(plan,pins)
+    digest=sign_rules(rules)
+    if plan.get("baseline_sha256",digest)!=digest:
+        raise ValueError("series baseline changed: check colours, fonts, terms, assets and stage roles")
+    if plan.get("reference_rules"):
+        reference=json.loads((base/plan["reference_rules"]).read_text("utf-8-sig"))
+        if sign_rules(reference["rules"])!=reference["sha256"]:
+            raise ValueError("inconsistent reference rules")
+        changed=[k for k,v in rules.items() if reference["rules"].get(k)!=v]
+        if changed or reference["sha256"]!=digest:
+            raise ValueError("series baseline changed: "+", ".join(changed))
+    return dict(rules=rules,sha256=digest)
+
+
+def check_stage_roles(plan,f):
+    expected=plan.get("stage_assets",{})
+    if not expected:
+        return
+    slots=f.get("slots",{})
+    stages=f.get("stages",{})
+    if set(stages)!=set(slots):
+        raise ValueError("assign each asset slot its confirmed semantic stage")
+    for ident,stage in stages.items():
+        if stage not in expected or expected[stage]!=slots[ident]["asset"]:
+            raise ValueError("incorrect asset for semantic stage "+str(stage)+" at "+ident)
+
+
+def edge_audit(figure,idx):
+    # Optional independent geometry for untransformed straight connectors in the edge frame.
+    result={}
+    for ident,link in figure.get("edge_checks",{}).items():
+        if ident not in figure["edges"]:
+            raise ValueError("edge check refers to unknown edge "+ident)
+        node=idx[ident]
+        if node.get("transform"):
+            raise ValueError("flatten connector transforms first")
+        if local(node.tag)=="line":
+            start,end=[tuple(float(node.get(q+i,"0")) for q in "xy") for i in ("1","2")]
+        elif local(node.tag)=="path":
+            m=re.fullmatch(r"\s*M\s*([-.+\d]+)[,\s]+([-.+\d]+)\s*([LHV])\s*([-.+\d]+)(?:[,\s]+([-.+\d]+))?\s*",node.get("d",""))
+            if not m or (m[3]=="L")!=(m[5] is not None):
+                raise ValueError("supply a single straight M-L, M-H or M-V edge")
+            start=float(m[1]),float(m[2])
+            end={"H":(float(m[4]),start[1]),"V":(start[0],float(m[4])),
+                 "L":(float(m[4]),float(m[5] or 0))}[m[3]]
+        else:
+            raise ValueError("unsupported edge geometry")
+        if node.get("marker-start") or not (node.get("marker-end") or "").startswith("url(#"):
+            raise ValueError("expected a directed end marker at "+ident)
+        tolerance=float(link.get("tolerance",2))
+        if not 0<=tolerance<math.inf:raise ValueError("bad connector tolerance")
+        errors=[math.dist(start,link["start"]),math.dist(end,link["end"])]
+        if start==end or not all(x<=tolerance for x in errors):
+            raise ValueError("connector direction or endpoint changed at "+ident)
+        result[ident]=dict(start=start,end=end,error=errors)
+    return result
 
 
 def apply(plan,base,out):
@@ -171,8 +360,10 @@ def apply(plan,base,out):
     pins={k:v["sha256"] for k,v in catalog.items()}
     if "asset_sha256" in plan and pins!=plan["asset_sha256"]:
         raise ValueError("asset set or file content changed since approval")
+    contract=verify_rules(plan,base,pins)
     report=[]
     for f in plan["figures"]:
+        check_stage_roles(plan,f)
         name=f["name"]
         if not re.fullmatch(r"[\w-]+",name):
             raise ValueError("simple output stem required")
@@ -190,7 +381,7 @@ def apply(plan,base,out):
             used.update(names)
             for target in names:
                 for index in [idx,second]:
-                    paint(index[target],plan["styles"][role])
+                    role_paint(index[target],plan["styles"][role],target in f.get("monochrome",[]))
         changes=[]
         for ident,key in f.get("terms",{}).items():
             t=plan["terms"][key]
@@ -201,6 +392,11 @@ def apply(plan,base,out):
                 raise ValueError("unconfirmed term "+ident)
             changes.append(dict(id=ident,term=key,old=original.text,new=t["to"]))
             original.text=second[ident].text=t["to"]
+            if ident in f.get("wrap",{}):
+                for index in (idx,second):
+                    wrap_term(index[ident],f["wrap"][ident],t["to"])
+        if set(f.get("wrap",{}))-set(f.get("terms",{})):
+            raise ValueError("wrap requires a confirmed term")
         slots=f.get("slots",{})
         if "expected_assets" in f and f["expected_assets"]!={k:v["asset"] for k,v in slots.items()}:
             raise ValueError("wrong asset at slot despite possible count match")
@@ -214,6 +410,12 @@ def apply(plan,base,out):
                 node=index[ident]
                 if any(e.get("id") in set(f["nodes"]+f["edges"]+list(f.get("terms",{}))) for e in node.iter()):
                     raise ValueError("slot contains a protected object")
+                if s.get("restore_visibility") is True:
+                    for prop,val in [("opacity","1"),("visibility","visible"),("display","inline")]:
+                        node.set(prop,val)
+                    if node.get("style"):
+                        node.set("style",";".join(t for t in node.get("style").split(";")
+                                if t.split(":")[0].strip() not in ("opacity","visibility","display")))
                 place(node,base/catalog[s["asset"]]["file"],"asset_"+ident,s["box"])
         for required in ["nodes","edges"]:
             ids=f[required]
@@ -236,13 +438,28 @@ def apply(plan,base,out):
             for ident in names:
                 if any(final[ident].get(k)!=str(v) for k,v in plan["styles"][role].items()):
                     raise ValueError("style mismatch "+ident)
-        entry=dict(name=name,source=digest(source),candidate=digest(candidate),svg=digest(svg),viewBox=view(root),
+        entry=dict(name=name,edge_checks=edge_audit(f,final),rules_sha256=contract["sha256"],source=digest(source),candidate=digest(candidate),svg=digest(svg),viewBox=view(root),
                    nodes=f["nodes"],edges=f["edges"],roles=roles,slots=slots,terms=changes)
         if plan.get("preview",True):
             entry["preview"]=render(svg,out/(name+".png"))
+            entry["ink"]=ink_bounds(svg,out/(name+".png"),f)
+        else:
+            entry["ink"]=None
         report.append(entry)
     reuse=copy.deepcopy(plan)
     reuse["asset_sha256"]=pins
+    reuse["baseline_sha256"]=contract["sha256"]
+    contract["retained"]={entry["name"]:entry["svg"] for entry in report}
+    contract["retained_sha256"]=sign_rules(contract["retained"])
+    if plan.get("lock_retained"):
+        if not plan.get("reference_rules"):raise ValueError("retained figures need an independent reference")
+        prior=json.loads((base/plan["reference_rules"]).read_text("utf-8-sig"))
+        keep=prior.get("retained",{})
+        if not keep or sign_rules(keep)!=prior.get("retained_sha256"):
+            raise ValueError("incomplete approved figure manifest")
+        drift=[name for name,v in keep.items() if contract["retained"].get(name)!=v]
+        if drift:raise ValueError("retained SVG changed or missing: "+", ".join(drift))
+    save(out/"rules.json",contract)
     for f in reuse["figures"]:
         f["expected_assets"]={k:v["asset"] for k,v in f.get("slots",{}).items()}
     save(out/"reuse.json",reuse)
@@ -256,4 +473,4 @@ if __name__=="__main__":
     p.add_argument("out",type=Path)
     a=p.parse_args()
     result=apply(json.loads(a.plan.read_text(encoding="utf-8-sig")),a.plan.parent,a.out)
-    print("structural checks only:",[r["name"] for r in result])
+    print("see audit.json for structural and rendered coverage:",[r["name"] for r in result])

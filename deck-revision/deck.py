@@ -16,6 +16,8 @@ from pptx.enum.chart import XL_CHART_TYPE
 from pptx.chart.data import CategoryChartData
 from pptx.oxml.ns import qn
 from PIL import Image
+import slide_guard
+from evidence import citations,stale,workbook_review
 
 
 def sha(path):
@@ -62,15 +64,24 @@ def info(s):
         v.update(slot=s.placeholder_format.idx,placeholder=str(s.placeholder_format.type))
     if s.has_text_frame:
         v["text"]=s.text
+        v["scripts"]=[[i,j,run.text,run._r.rPr.get("baseline")]
+          for i,paragraph in enumerate(s.text_frame.paragraphs) for j,run in enumerate(paragraph.runs)
+          if run._r.rPr is not None and run._r.rPr.get("baseline") not in (None,"0")]
     if s.has_table:
         v["table"]=[[c.text for c in r.cells] for r in s.table.rows]
         v["grid_size"]=[sum(c.width for c in s.table.columns)/914400,sum(r.height for r in s.table.rows)/914400]
     if s.has_chart:
         chart=s.chart
+        try:
+            if chart.value_axis.has_title:
+                v["axis_label"]=chart.value_axis.axis_title.text_frame.text
+        except (ValueError,AttributeError):
+            pass
         v["chart"]={"type":str(chart.chart_type),"series":[[t.name,list(t.values)] for t in chart.series]}
         if chart.plots and hasattr(chart.plots[0],"categories"):
             v["chart"]["categories"]=[str(x.label) for x in chart.plots[0].categories]
     if s.shape_type==ST.PICTURE:
+        v["crop"]=[s.crop_left,s.crop_top,s.crop_right,s.crop_bottom]
         v["image"]=hashlib.sha256(s.image.blob).hexdigest()
     if s.shape_type==ST.GROUP:
         v["children"]=[info(t) for t in s.shapes]
@@ -183,8 +194,8 @@ def add(slide,item,base):
             if "pt" in item:
                 for p in s.text_frame.paragraphs:
                     p.font.size=Pt(item["pt"])
-        elif kind=="image":
-            raw=item.get("blob") or (base/item["file"]).read_bytes()
+        elif kind in ("image","paper_figure"):
+            raw=slide_guard.figure(item,base) if kind=="paper_figure" else item.get("blob") or (base/item["file"]).read_bytes()
             with Image.open(io.BytesIO(raw)) as im:
                 a,b=im.size
             mult=min(w/a,h/b)
@@ -202,11 +213,52 @@ def add(slide,item,base):
                   "column":XL_CHART_TYPE.COLUMN_CLUSTERED}[item["chart"]]
             s=slide.shapes.add_chart(mode,x,y,w,h,chartdata(item))
             s.chart.has_legend=len(item["series"])>1
+            if item.get("reading_style"):
+                # Opt in only for editable charts whose styling is not locked by the template.
+                from pptx.dml.color import RGBColor
+                chart=s.chart
+                chart.has_title=False
+                axis=chart.value_axis
+                axis.has_major_gridlines=True
+                axis.major_gridlines.format.line.color.rgb=RGBColor.from_string("D6E1EA")
+                axis.major_gridlines.format.line.width=Pt(.7)
+                for ax in (axis,chart.category_axis):
+                    ax.tick_labels.font.size=Pt(14)
+                    ax.tick_labels.font.color.rgb=RGBColor.from_string("284357")
+                if item["chart"] in ("bar","column"):
+                    palette=item.get("colors",["226783","CF632E","257D68","674D9F"])
+                    chart.plots[0].gap_width=105
+                    for j,line in enumerate(chart.series):
+                        if len(chart.series)==1:
+                            marks=list(enumerate(line.points))
+                        else:
+                            marks=[(j,line)]
+                        for k,mark in marks:
+                            mark.format.fill.solid()
+                            mark.format.fill.fore_color.rgb=RGBColor.from_string(palette[k%len(palette)])
+                    vals=[v for _,row in item["series"] for v in row if v is not None]
+                    if vals and min(vals)>=0:
+                        axis.minimum_scale=0
+            if item.get("labels"):
+                plot=s.chart.plots[0]
+                plot.has_data_labels=True
+                plot.data_labels.show_value=True
+                plot.data_labels.font.size=Pt(14)
+                if item.get("reading_style") and item["chart"] in ("bar","column"):
+                    from pptx.enum.chart import XL_DATA_LABEL_POSITION
+                    plot.data_labels.position=XL_DATA_LABEL_POSITION.INSIDE_END
+                    plot.data_labels.font.bold=True
+                    plot.data_labels.font.color.rgb=RGBColor.from_string("FFFFFF")
+                if item.get("number_format"):
+                    plot.data_labels.number_format=item["number_format"]
             if "unit" in item:
                 s.chart.value_axis.has_title=True
                 s.chart.value_axis.axis_title.text_frame.text=item["unit"]
         else:
             raise ValueError("unsupported object "+kind)
+    if kind=="text" and "slot" in item and "pt" in item:
+        for para in s.text_frame.paragraphs:
+            para.font.size=Pt(float(item["pt"]))
     if "name" in item:
         s.name=item["name"]
     return s
@@ -250,7 +302,7 @@ def edit(slide,op):
     return dict(before=before,after=info(s))
 
 
-def transplant(slide,source,mapping,base):
+def transplant(slide,source,mapping,base,zones=()):
     old={s.shape_id:s for s in source.shapes}
     needed={i for i,s in old.items() if not (s.is_placeholder and s.has_text_frame and not s.text.strip())}
     ensure(set(mapping)=={str(i) for i in needed},"every nonempty source object must have a destination")
@@ -259,6 +311,8 @@ def transplant(slide,source,mapping,base):
         s=old[int(k)]
         if s.has_chart or s.has_table:
             x,y,w,h=region(slide,dest)
+            if dest.get("avoid_reserved"):
+                x,y,w,h=slide_guard.fit_region([x,y,w,h],zones)
             element=deepcopy(s._element)
             for e in element.iter():
                 for a,val in list(e.attrib.items()):
@@ -288,10 +342,15 @@ def transplant(slide,source,mapping,base):
             lines=[dict(text=p.text,level=p.level) for p in s.text_frame.paragraphs]
             new=add(slide,dict(dest,kind="text",text=lines),base)
             for oldp,newp in zip(s.text_frame.paragraphs,new.text_frame.paragraphs):
-                if "".join(r.text for r in oldp.runs)!=oldp.text:
-                    continue
                 newp.clear()
-                for source_run in oldp.runs:
+                source_runs=iter(oldp.runs)
+                for child in oldp._p:
+                    if child.tag==qn("a:br"):
+                        newp.add_line_break()
+                        continue
+                    if child.tag!=qn("a:r"):
+                        continue
+                    source_run=next(source_runs)
                     rr=newp.add_run()
                     rr.text=source_run.text
                     rr.font.bold=source_run.font.bold
@@ -301,10 +360,10 @@ def transplant(slide,source,mapping,base):
         else:
             raise ValueError(f"map unsupported object {k} with native adapter")
         old_info,new_info=info(s),info(new)
-        for field in ("chart","image","text","table"):
+        for field in ("chart","image","text","table","scripts"):
             if field in old_info:
                 ensure(old_info[field]==new_info.get(field),"content lost in transfer")
-        moved.append(dict(source_id=int(k),target_id=new.shape_id,destination=dest))
+        moved.append(dict(source_id=int(k),target_id=new.shape_id,destination=dest,actual_box=box(new)))
     return moved
 
 
@@ -331,6 +390,7 @@ def make(plan_file,out):
     initial=inventory(source) if source else {}
     edits=[]
     for i,p in enumerate(plan["pages"]):
+        zones=list(p.get("keep_clear",[]))
         if mode=="edit":
             slide=pres.slides[i]
             changes=[edit(slide,op) for op in p.get("edits",[])]
@@ -341,7 +401,8 @@ def make(plan_file,out):
             ensure(len(slots)==len(set(slots)),"duplicate slot on page "+str(i+1))
             slide=pres.slides.add_slide(layout)
             if mode=="transfer":
-                changes=transplant(slide,original.slides[i],p["map"],base)
+                zones+=slide_guard.protected(slide,pres.slide_width,pres.slide_height)
+                changes=transplant(slide,original.slides[i],p["map"],base,zones)
                 if original.slides[i]._element.get("show") is not None:
                     slide._element.set("show",original.slides[i]._element.get("show"))
                 if notes(original.slides[i]):
@@ -353,12 +414,22 @@ def make(plan_file,out):
             slide.notes_slide.notes_text_frame.text=p["notes"]
         if mode=="build":
             ensure(notes(slide).strip(),"supply usable speaker notes")
-        edits.append(dict(page=i+1,changes=changes,notes_changed=("notes" in p)))
+        edits.append(dict(page=i+1,changes=changes,notes_changed=("notes" in p),
+                          keep_clear=zones))
     out.mkdir(parents=True,exist_ok=False)
     file=out/"presentation.pptx"
     pres.save(str(file))
     with ZipFile(file) as z:
         ensure(len(z.namelist())==len(set(z.namelist())),"part collision, inspect chart and media relationships")
+    package=slide_guard.package(file)
+    if mode=="edit":
+        source_package=slide_guard.package(source)
+        package["original_sha256"]=source_package["sha256"]
+        def structural(log):
+            return Counter((path,role,target) for path,key,role,target in log["links"] if role in ("chart","image","package","notesSlide"))
+        package["lost_bindings"]=list((structural(source_package)-structural(package)).elements())
+        package["added_bindings"]=list((structural(package)-structural(source_package)).elements())
+    save(out/"package-check.json",package)
     actual=inventory(file)
     expected=inventory(template)
     ensure(len(actual["pages"])==len(plan["pages"]),"rendered slide count mismatch")
@@ -369,9 +440,19 @@ def make(plan_file,out):
         if key.startswith("ppt/theme/") and key in actual["template_parts"]:
             ensure(val==actual["template_parts"][key],"changed theme")
     ensure(actual["size"]==expected["size"],"slide dimensions differ from template")
-    issues=[]
+    issues=[[v["part"],v["id"],"review image crop",v["ltrb"]] for v in package["crops"] if v["review"]]
+    if package.get("lost_bindings"):issues.append(["inspect lost chart, image, workbook or notes relations",package["lost_bindings"]])
+    plates=[]
     for i,(slide,p) in enumerate(zip(actual["pages"],plan["pages"])):
         ensure(len(set(s["id"] for s in slide["shapes"]))==len(slide["shapes"]),"duplicate shape ID")
+        if mode=="build":
+            for item,change in zip(p["items"],edits[i]["changes"]):
+                if item["kind"]!="paper_figure":continue
+                target=next(v for v in slide["shapes"] if v["id"]==change["id"])
+                ensure(target["image"]==change["image"] and not any(target["crop"]),"changed image or additional crop")
+                ensure(any(a["file"]==item["file"] and a["page"]==item["page"] for a in p["sources"]),"figure page not cited")
+                plates.append(dict(slide=i+1,id=change["id"],claim=p["claim"],source_sha256=sha(base/item["file"]),
+                    picture_sha256=target["image"],frame=target["box"],figure=item))
         if "layout" in p:
             want=next(l for l in expected["layouts"] if l["master"]==p.get("master",0) and l["index"]==p["layout"])
             ensure(slide["layout"]==want["part"],"wrong layout")
@@ -385,11 +466,38 @@ def make(plan_file,out):
         if mode=="transfer":
             ensure(slide["notes"]==initial["pages"][i]["notes"],"notes lost")
             ensure(slide["hidden"]==initial["pages"][i]["hidden"],"hidden slide status lost")
+            positions={v["id"]:v.get("box") for v in slide["shapes"]}
+            for move in edits[i]["changes"]:
+                b=positions[move["target_id"]]
+                if not b:continue
+                for zone in edits[i]["keep_clear"]:
+                    a=zone["box"]
+                    overlap=math.prod(max(0,min(a[j]+a[j+2],b[j]+b[j+2])-max(a[j],b[j])) for j in range(2))
+                    if overlap>.001:
+                        issues.append([i+1,move["target_id"],"protected template region",zone["name"],round(overlap,4)])
         for s in slide["shapes"]:
             if s["box"]:
                 x,y,w,h=s["box"]
                 if min(x,y)<-.015 or x+w>actual["size"][0]+.015 or y+h>actual["size"][1]+.015:
                     issues.append([i+1,s["id"],"object outside slide"])
+    tracked=[dict(slide=i,**f) for i,(page,slide) in enumerate(zip(plan["pages"],actual["pages"]),1)
+             for f in citations(page,slide)]
+    issues.extend([v["slide"],v["object"],"cited value conflicts: "+v["label"]]
+                  for v in tracked if v["status"]=="conflict")
+    previous=stale(initial["pages"],actual["pages"]) if mode=="edit" else []
+    issues.extend([v["slide"],v["object"],"check previous value "+v["old"]+" in "+v["excerpt"]] for v in previous)
+    issues.extend(workbook_review(pres))
+    pacing=[]
+    for n,(page,slide) in enumerate(zip(plan["pages"],actual["pages"]),1):
+        notes_text=slide["notes"]
+        words=len(re.findall(r"[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*",notes_text))
+        chars=len(re.findall(r"[\u3400-\u9fff]",notes_text))
+        sec=round(60*(words/135+chars/230),1)
+        pacing.append(dict(slide=n,budget=page["seconds"],approx_speech_seconds=sec,
+                           review_timing=sec>page["seconds"] or sec<.55*page["seconds"]))
+    save(out/"evidence-check.json",dict(statements=tracked,figures=plates,pacing=pacing,previous_values=previous,
+            unresolved=[f for f in tracked if f["status"]!="match"],flags=issues,
+            scope="Literal associations and rectangular workbooks only. Check conditions and units manually."))
     save(out/"audit.json",dict(mode=mode,audience=plan["audience"],seconds=plan["seconds"],evidence=anchors,
                                plan_hash=hashlib.sha256(json.dumps(plan,sort_keys=True).encode()).hexdigest(),
                                template_sha256=sha(template),input_sha256=sha(source) if source else None,

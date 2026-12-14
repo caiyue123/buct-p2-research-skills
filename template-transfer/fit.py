@@ -25,7 +25,7 @@ def check(start,folder):
         for m in record["changes"]:
             a,b=before[m["source_id"]],after[m["target_id"]]
             targets.append(b["id"])
-            for key in ("text","chart","table","image"):
+            for key in ("text","chart","table","image","scripts"):
                 if a.get(key)!=b.get(key):
                     issues.append([b["id"],key+" changed"])
             if not b["box"]:
@@ -43,6 +43,16 @@ def check(start,folder):
             if "table" in s and s["box"]:
                 if any(abs(a-b)>.001 for a,b in zip(s["grid_size"],s["box"][2:])):
                     issues.append([k,"grid differs from table bounds"])
+        # Keep the template's explicit exclusions, including master objects invisible to slide.shapes.
+        for keep in record.get("keep_clear",[]):
+            zone=keep["box"]
+            ensure(len(zone)==4 and min(zone[2:])>0,"bad protected region")
+            for tid in targets:
+                b=after[tid]["box"]
+                if b is None:continue
+                width,height=[max(0,min(zone[j]+zone[j+2],b[j]+b[j+2])-max(zone[j],b[j])) for j in range(2)]
+                if width*height>.001:
+                    issues.append([tid,"protected template region",keep["name"],round(width*height,3)])
         for left,right in combinations(targets,2):
             a,b=after[left]["box"],after[right]["box"]
             if not a or not b:

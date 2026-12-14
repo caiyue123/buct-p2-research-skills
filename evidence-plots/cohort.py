@@ -1,5 +1,6 @@
 """Workorder-defined analytic population. UTF-8 delimited files or a read-only SQLite query."""
 import csv
+import re
 import hashlib
 import json
 import math
@@ -35,6 +36,54 @@ def table(p,fields,rows):
         w.writerows(rows)
 
 
+def confirm_population(db,plan,fields,records):
+    """Reconcile the requested unit of analysis before any exclusions or deduplication."""
+    spec=plan.get("population")
+    statement=plan.get("sql","")
+    # Require a separate denominator for explicit joins. Indirect joins via views
+    # and other relational operations still need a workorder-level decision.
+    if spec is None:
+        if re.search(r"\bjoin\b",statement,re.I):
+            raise ValueError("JOIN requires population.sql, key and basis for an independent comparison")
+        return {"status":"not supplied","rows_after_query":len(records)}
+    query=spec.get("sql","").strip()
+    keys=spec.get("key",plan.get("key"))
+    if (not spec.get("basis") or not isinstance(keys,list) or not keys or
+            len(set(keys))!=len(keys) or not all(isinstance(k,str) and k in fields for k in keys)):
+        raise ValueError("population requires an explicit basis and valid key columns")
+    if not re.match(r"^(select|with)\b",query,re.I):
+        raise ValueError("population check requires a read-only reference query")
+    normalize=lambda sql:" ".join(sql.rstrip(" ;").lower().split())
+    if normalize(query)==normalize(statement) and spec.get("params",[])==plan.get("params",[]):
+        raise ValueError("provide an independent population query, not the analysis query")
+    cur=db.execute(query,spec.get("params",[]))
+    columns=[v[0] for v in cur.description]
+    if len(set(columns))!=len(columns) or set(keys)-set(columns):
+        raise ValueError("reference result must expose the same key names exactly once")
+    def multiset(rows,cols):
+        ix=[cols.index(k) for k in keys]
+        ids=Counter()
+        for row in rows:
+            key=tuple(row[j] for j in ix)
+            if any(x is None or isinstance(x,bytes) or not str(x).strip() for x in key):
+                raise ValueError("missing or opaque population identifier")
+            ids[key]+=1
+        return ids
+    target=multiset(cur,columns)
+    actual=multiset(records,fields)
+    if not target:raise ValueError("empty reference population")
+    if any(x!=1 for x in target.values()):
+        raise ValueError("reference keys are not unique, specify the full observational unit")
+    missing=target-actual
+    extra=actual-target
+    diff=dict(missing=sum(missing.values()),unexpected_or_repeated=sum(extra.values()),
+              missing_examples=list(missing)[:4],extra_examples=list(extra)[:4])
+    if missing or extra:
+        raise ValueError("population mismatch "+json.dumps(diff,ensure_ascii=False))
+    return dict(status="matched",keys=keys,expected=len(target),rows_after_query=len(records),
+                basis=spec["basis"],sql=query,params=spec.get("params",[]),**diff)
+
+
 def source(c,base):
     path=(base/c["input"]).resolve()
     digest=sha(path)
@@ -52,6 +101,7 @@ def source(c,base):
             cur=db.execute(q,c.get("params",[]))
             fields=[col[0] for col in cur.description]
             rows=cur.fetchall()
+            meta["population"]=confirm_population(db,c,fields,rows)
             meta.update(sql=q,params=c.get("params",[]),schema=schema,sqlite=sqlite3.sqlite_version)
     else:
         with path.open(encoding=c.get("encoding","utf-8-sig"),newline="") as f:
