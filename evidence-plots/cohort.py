@@ -1,0 +1,185 @@
+"""Workorder-defined analytic population. UTF-8 delimited files or a read-only SQLite query."""
+import csv
+import hashlib
+import json
+import math
+import platform
+import sqlite3
+from collections import Counter, defaultdict
+from contextlib import closing
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+import numpy as np
+
+
+def sha(p):
+    return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+
+def get(p):
+    return json.loads(Path(p).read_text(encoding="utf-8-sig"))
+
+
+def put(p,x):
+    path=Path(p)
+    raw=json.dumps(x,ensure_ascii=False,indent=2,allow_nan=False,default=lambda x:x.item())+"\n"
+    tmp=path.with_suffix(path.suffix+".part")
+    tmp.write_text(raw,encoding="utf-8")
+    tmp.replace(path)
+
+
+def table(p,fields,rows):
+    with Path(p).open("w",encoding="utf-8",newline="") as f:
+        w=csv.writer(f,lineterminator="\n")
+        w.writerow(fields)
+        w.writerows(rows)
+
+
+def source(c,base):
+    path=(base/c["input"]).resolve()
+    digest=sha(path)
+    meta=dict(sha256=digest,source=c["input"],basis=c["basis"],python=platform.python_version(),numpy=np.__version__)
+    if "sql" in c or path.suffix.lower() in (".db",".sqlite",".sqlite3"):
+        if Path(str(path)+"-wal").exists():
+            raise ValueError("use a consistent SQLite backup with no external WAL")
+        with closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True)) as db:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("PRAGMA trusted_schema=OFF")
+            schema=db.execute("SELECT name,sql FROM sqlite_master WHERE type IN ('table','view') ORDER BY name").fetchall()
+            q=c["sql"]
+            if q.strip().split()[0].lower() not in ("select","with"):
+                raise ValueError("SELECT query required")
+            cur=db.execute(q,c.get("params",[]))
+            fields=[col[0] for col in cur.description]
+            rows=cur.fetchall()
+            meta.update(sql=q,params=c.get("params",[]),schema=schema,sqlite=sqlite3.sqlite_version)
+    else:
+        with path.open(encoding=c.get("encoding","utf-8-sig"),newline="") as f:
+            it=csv.reader(f,delimiter=c.get("delimiter",","),strict=True)
+            fields=next(it,[])
+            rows=list(it)
+    if not fields or not all(fields) or len(set(fields))!=len(fields) or any(len(r)!=len(fields) for r in rows):
+        raise ValueError("ambiguous header or ragged rows; alias repeated columns")
+    if sha(path)!=digest:
+        raise ValueError("input changed while reading")
+    meta.update(fields=fields,n_input=len(rows))
+    return [dict(zip(fields,r)) for r in rows],meta
+
+
+def cohort(c,base):
+    rows,meta=source(c,base)
+    y,x,g=c["y"],c.get("x"),c.get("group")
+    pair=c.get("pair")
+    keys=c.get("key",[])
+    if not isinstance(keys,list) or not all(isinstance(k,str) for k in keys):
+        raise ValueError("key must be a list of columns")
+    needed=set(keys+[k for k in [y,x,g,pair] if k])
+    if needed-set(meta["fields"]):
+        raise ValueError("unknown columns "+str(needed-set(meta["fields"])))
+    if not c["basis"] or not c.get("unit") or not c.get("design"):
+        raise ValueError("document workorder, outcome unit and design")
+    if c.get("duplicates","error") not in ("error","collapse_exact","retain"):
+        raise ValueError("unknown duplicate policy")
+    def raw(v):
+        return "" if v is None else str(v).strip()
+    def missing(field,v):
+        if not raw(v):
+            return True
+        for m in c.get("missing",{}).get(field,[]):
+            if raw(m)==raw(v):
+                return True
+            if isinstance(v,(int,float)):
+                try:
+                    if Decimal(str(v))==Decimal(str(m)):
+                        return True
+                except InvalidOperation:
+                    pass
+        return False
+    ids=defaultdict(list)
+    if keys:
+        for i,r in enumerate(rows):
+            k=tuple(raw(r[f]) for f in keys)
+            if any(missing(f,r[f]) for f in keys):
+                raise ValueError(f"incomplete key at query record {i+1}")
+            ids[k].append(i)
+    excluded={}
+    duplicate_groups=[]
+    for key,seq in ids.items():
+        if len(seq)<2:
+            continue
+        equal=all(rows[j]==rows[seq[0]] for j in seq)
+        duplicate_groups.append(dict(key=key,records=[j+1 for j in seq],identical=equal))
+        policy=c.get("duplicates","error")
+        if policy=="retain":
+            continue
+        if policy!="collapse_exact" or not equal:
+            raise ValueError(f"resolve repeated key before inference: {key}, query rows {[j+1 for j in seq]}")
+        for j in seq[1:]:
+            excluded[j]=["duplicate"]
+    def parse(r,f,issues):
+        value=raw(r[f])
+        if missing(f,r[f]):
+            issues.append(f+":missing")
+            return
+        try:
+            z=float(value)
+            if not math.isfinite(z):
+                raise ValueError()
+        except ValueError:
+            issues.append(f+":invalid")
+            return
+        if f in c.get("bounds",{}):
+            lo,hi=c["bounds"][f]
+            if (lo is not None and z<lo) or (hi is not None and z>hi):
+                issues.append(f+":outside_approved_bounds")
+        return z
+    keep=[]
+    for i,r in enumerate(rows):
+        if i in excluded:
+            continue
+        issues=[]
+        a=parse(r,y,issues)
+        b=parse(r,x,issues) if x else None
+        level=raw(r[g]) if g else "all"
+        block=raw(r[pair]) if pair else None
+        for f,v in [(g,level),(pair,block)]:
+            if f and missing(f,r[f]):
+                issues.append(f+":missing")
+        if issues:
+            excluded[i]=issues
+        else:
+            keep.append(dict(record=i+1,group=level,x=b,y=a,pair=block))
+    if not keep:
+        raise ValueError("no eligible records; inspect units, query and exclusions")
+    levels=list(dict.fromkeys(r["group"] for r in keep))
+    order=c.get("order",sorted(levels))
+    if len(set(order))!=len(order) or set(order)!=set(levels):
+        raise ValueError(f"missing or unexpected group, observed {levels}")
+    flagged=[]
+    summaries=[]
+    for grp in order:
+        sub=[r for r in keep if r["group"]==grp]
+        arr=np.array([r["y"] for r in sub])
+        q1,med,q3=np.percentile(arr,[25,50,75])
+        iqr=q3-q1
+        if len(sub)>=4:
+            flagged.extend(r["record"] for r in sub if r["y"]<q1-1.5*iqr or r["y"]>q3+1.5*iqr)
+        summaries.append(dict(group=grp,n=len(arr),mean=math.fsum(arr)/len(arr),
+                              sd=float(arr.std(ddof=1)) if len(arr)>1 else None,
+                              min=float(arr.min()),q1=q1,median=med,q3=q3,max=float(arr.max())))
+    meta.update(duplicate_groups=duplicate_groups,excluded=[dict(record=i+1,reasons=excluded[i]) for i in sorted(excluded)],
+                n_used=len(keep),iqr_review_only=flagged,
+                exact_repeat_rows=len(rows)-len({tuple(r.values()) for r in rows}),
+                source_rows=rows)
+    if len(keep)+len(excluded)!=len(rows):
+        raise ValueError("row accounting mismatch")
+    return dict(log=meta,rows=keep,summary=summaries,order=order)
+
+
+def save_cohort(data,c,out):
+    put(out/"cohort.json",data)
+    put(out/"plan.json",c)
+    table(out/"analysis.csv",["record","group","x","y","pair"],
+          [[r[k] for k in ("record","group","x","y","pair")] for r in data["rows"]])
+    keys=list(data["summary"][0])
+    table(out/"summary.csv",keys,[[s[k] for k in keys] for s in data["summary"]])
