@@ -36,6 +36,13 @@ def table(p,fields,rows):
         w.writerows(rows)
 
 
+def joined(sql):
+    """Ignore SQL literals, quoted identifiers and comments when locating an explicit JOIN."""
+    tokens = re.sub(r"""'(?:''|[^'])*'|"(?:""|[^"])*"|\[[^\]]*\]|`(?:``|[^`])*`|--[^\r\n]*|/\*.*?(?:\*/|\Z)""",
+                    " ", sql, flags=re.S)
+    return bool(re.search(r"(?<![\w$])join(?![\w$])",tokens,re.I))
+
+
 def confirm_population(db,plan,fields,records):
     """Reconcile the requested unit of analysis before any exclusions or deduplication."""
     spec=plan.get("population")
@@ -43,7 +50,7 @@ def confirm_population(db,plan,fields,records):
     # Require a separate denominator for explicit joins. Indirect joins via views
     # and other relational operations still need a workorder-level decision.
     if spec is None:
-        if re.search(r"\bjoin\b",statement,re.I):
+        if joined(statement):
             raise ValueError("JOIN requires population.sql, key and basis for an independent comparison")
         return {"status":"not supplied","rows_after_query":len(records)}
     query=spec.get("sql","").strip()
@@ -96,7 +103,7 @@ def source(c,base):
             db.execute("PRAGMA trusted_schema=OFF")
             schema=db.execute("SELECT name,sql FROM sqlite_master WHERE type IN ('table','view') ORDER BY name").fetchall()
             q=c["sql"]
-            if q.strip().split()[0].lower() not in ("select","with"):
+            if not re.match(r"^\s*(select|with)\b",q,re.I):
                 raise ValueError("SELECT query required")
             cur=db.execute(q,c.get("params",[]))
             fields=[col[0] for col in cur.description]
@@ -138,9 +145,10 @@ def cohort(c,base):
         for m in c.get("missing",{}).get(field,[]):
             if raw(m)==raw(v):
                 return True
-            if isinstance(v,(int,float)):
+            # Only declared numeric axes use numeric equivalence. Textual identifiers retain zeros.
+            if field in (x,y) and raw(m):
                 try:
-                    if Decimal(str(v))==Decimal(str(m)):
+                    if Decimal(raw(v))==Decimal(raw(m)):
                         return True
                 except InvalidOperation:
                     pass
@@ -184,6 +192,7 @@ def cohort(c,base):
                 issues.append(f+":outside_approved_bounds")
         return z
     keep=[]
+    gaps=[]
     for i,r in enumerate(rows):
         if i in excluded:
             continue
@@ -197,6 +206,8 @@ def cohort(c,base):
                 issues.append(f+":missing")
         if issues:
             excluded[i]=issues
+            if x and b is not None and all(issue.startswith(y+":") for issue in issues):
+                gaps.append(dict(group=level,x=b,record=i+1,reasons=issues))
         else:
             keep.append(dict(record=i+1,group=level,x=b,y=a,pair=block))
     if not keep:
@@ -217,7 +228,7 @@ def cohort(c,base):
         summaries.append(dict(group=grp,n=len(arr),mean=math.fsum(arr)/len(arr),
                               sd=float(arr.std(ddof=1)) if len(arr)>1 else None,
                               min=float(arr.min()),q1=q1,median=med,q3=q3,max=float(arr.max())))
-    meta.update(duplicate_groups=duplicate_groups,excluded=[dict(record=i+1,reasons=excluded[i]) for i in sorted(excluded)],
+    meta.update(gaps=gaps,duplicate_groups=duplicate_groups,excluded=[dict(record=i+1,reasons=excluded[i]) for i in sorted(excluded)],
                 n_used=len(keep),iqr_review_only=flagged,
                 exact_repeat_rows=len(rows)-len({tuple(r.values()) for r in rows}),
                 source_rows=rows)
