@@ -30,7 +30,31 @@ def load(p):
                       parse_constant=finite,parse_float=finite)
 
 
-def check(case_file,root):
+def verify_copies(result, root, manifest_path, bindings):
+    """For byte-preserving exports only. Compare with a separately verified run."""
+    if not manifest_path and not bindings:
+        return {}
+    if not manifest_path or not bindings:
+        raise ValueError("supply both --manifest and at least one --match KEY=FILE")
+    files = load(manifest_path)["files"]
+    accepted = {}
+    for binding in bindings:
+        field, sep, name = binding.partition("=")
+        if not sep or not field or field in accepted or name not in files:
+            raise ValueError("invalid or repeated file binding: "+binding)
+        rel = result.get(field)
+        if not isinstance(rel,str) or not rel.strip():
+            raise ValueError("missing delivery path: "+field)
+        target = (root/rel).resolve()
+        if not target.is_relative_to(root.resolve()) or not target.is_file():
+            raise ValueError("missing or external delivery: "+field)
+        if hashlib.sha256(target.read_bytes()).hexdigest() != files[name]:
+            raise ValueError(f"delivery differs from verified run: {field} / {name}")
+        accepted[field] = name
+    return accepted
+
+
+def check(case_file,root,manifest=None,bindings=None):
     case=load(case_file)
     result=load(root/"result.json")
     if not isinstance(result,dict) or result.get("case_id")!=case["case_id"]:
@@ -188,12 +212,16 @@ def check(case_file,root):
     fields(result,case["output_contract"],"")
     if errors:
         raise ValueError(" | ".join(errors))
-    return {"case_id":case["case_id"],"basic_checks":True,"manual_review":notes,"sha256":fingerprints}
+    matched = verify_copies(result,root,manifest,bindings)
+    return {"case_id":case["case_id"],"basic_checks":True,"manual_review":notes,
+            "sha256":fingerprints,"matched_copies":matched}
 
 
 if __name__=="__main__":
     p=argparse.ArgumentParser()
     p.add_argument("case",type=Path)
     p.add_argument("root",type=Path)
+    p.add_argument("--manifest",type=Path,help="manifest from the verified run before export")
+    p.add_argument("--match",action="append",help="top-level result field=original filename, repeatable")
     a=p.parse_args()
-    print(json.dumps(check(a.case,a.root),ensure_ascii=False))
+    print(json.dumps(check(a.case,a.root,a.manifest,a.match),ensure_ascii=False))
