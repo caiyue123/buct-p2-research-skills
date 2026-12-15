@@ -17,6 +17,7 @@ from pptx.chart.data import CategoryChartData
 from pptx.oxml.ns import qn
 from PIL import Image
 import slide_guard
+import revision
 from evidence import citations,stale,workbook_review
 
 
@@ -259,6 +260,29 @@ def add(slide,item,base):
     if kind=="text" and "slot" in item and "pt" in item:
         for para in s.text_frame.paragraphs:
             para.font.size=Pt(float(item["pt"]))
+    if kind=="text" and any(k in item for k in ("align","bold","color")):
+        from pptx.dml.color import RGBColor
+        from pptx.enum.text import PP_ALIGN
+        for para in s.text_frame.paragraphs:
+            if "align" in item:
+                para.alignment={"left":PP_ALIGN.LEFT,"center":PP_ALIGN.CENTER,"right":PP_ALIGN.RIGHT}[item["align"]]
+            if "bold" in item:
+                para.font.bold=item["bold"]
+            if "color" in item:
+                para.font.color.rgb=RGBColor.from_string(item["color"])
+    if kind=="table" and item.get("reading_style"):
+        from pptx.dml.color import RGBColor
+        from pptx.enum.text import PP_ALIGN,MSO_ANCHOR
+        for i,row in enumerate(s.table.rows):
+            for j,cell in enumerate(row.cells):
+                cell.fill.solid()
+                cell.fill.fore_color.rgb=RGBColor.from_string("17465C" if not i else ("EEF5F7" if i%2 else "F7FAFB"))
+                cell.vertical_anchor=MSO_ANCHOR.MIDDLE
+                for para in cell.text_frame.paragraphs:
+                    para.alignment=PP_ALIGN.CENTER
+                    para.font.size=Pt(item.get("pt",17))
+                    para.font.bold=not i
+                    para.font.color.rgb=RGBColor.from_string("FFFFFF" if not i else "173E50")
     if "name" in item:
         s.name=item["name"]
     return s
@@ -273,14 +297,18 @@ def by_id(slide,num):
 def edit(slide,op):
     s=by_id(slide,op["id"])
     before=info(s)
+    result={}
     if "series" in op:
         ensure(s.has_chart and before["chart"]==op["before"],"chart precondition failed")
-        ensure(len(op["series"])==len(s.chart.series),"unexpected series count change")
-        s.chart.replace_data(chartdata(op))
+        result=revision.update_chart(s.chart,op)
     else:
+        if "cell" in op:
+            ensure(s.has_table and len(op["cell"])==2 and all(type(k) is int and k>=0 for k in op["cell"]),
+                   "invalid table coordinates")
+            ensure(not s.table.cell(*op["cell"]).is_spanned,"cannot edit covered cell")
         tf=s.table.cell(*op["cell"]).text_frame if "cell" in op else s.text_frame
         old,new=op["old"],op["new"]
-        ensure(old and tf.text.count(old)==1 and old!=new,"expected one nontrivial exact edit")
+        revision.edit_span(tf.text,op)
         hit=False
         for para in tf.paragraphs:
             if old not in para.text:
@@ -290,16 +318,32 @@ def edit(slide,op):
             ensure(text==para.text and old in text,"adapt rich fields and line breaks explicitly")
             start=text.index(old)
             end=start+len(old)
+            # Write only the changed middle, leaving separate unit and superscript runs intact.
+            replacement=new
+            if len(old)!=len(new):
+                while start<end and replacement and text[start]==replacement[0]:
+                    start+=1
+                    replacement=replacement[1:]
+                while end>start and replacement and text[end-1]==replacement[-1]:
+                    end-=1
+                    replacement=replacement[:-1]
             pos=0
             for run in runs:
                 length=len(run.text)
-                if pos<end and pos+length>start:
-                    run.text=run.text[:max(0,start-pos)]+(new if pos<=start else "")+run.text[max(0,end-pos):]
+                if start==end and replacement and (pos<=start<pos+length or start==len(text)==pos+length):
+                    run.text=run.text[:start-pos]+replacement+run.text[start-pos:]
+                    replacement=""
+                elif pos<end and pos+length>start:
+                    if len(old)==len(new):
+                        insert=new[max(0,pos-start):min(len(new),pos+length-start)]
+                    else:
+                        insert=replacement if pos<=start else ""
+                    run.text=run.text[:max(0,start-pos)]+insert+run.text[max(0,end-pos):]
                 pos+=length
             ensure(para.text==text.replace(old,new),"edit drift")
             hit=True
         ensure(hit,"multiline or field edit requires explicit handling")
-    return dict(before=before,after=info(s))
+    return dict(before=before,after=info(s),**result)
 
 
 def transplant(slide,source,mapping,base,zones=()):
@@ -400,6 +444,8 @@ def make(plan_file,out):
             slots=[int(t["slot"]) for t in requested if "slot" in t]
             ensure(len(slots)==len(set(slots)),"duplicate slot on page "+str(i+1))
             slide=pres.slides.add_slide(layout)
+            if mode=="build":
+                zones+=slide_guard.protected(slide,pres.slide_width,pres.slide_height)
             if mode=="transfer":
                 zones+=slide_guard.protected(slide,pres.slide_width,pres.slide_height)
                 changes=transplant(slide,original.slides[i],p["map"],base,zones)
@@ -414,7 +460,8 @@ def make(plan_file,out):
             slide.notes_slide.notes_text_frame.text=p["notes"]
         if mode=="build":
             ensure(notes(slide).strip(),"supply usable speaker notes")
-        edits.append(dict(page=i+1,changes=changes,notes_changed=("notes" in p),
+        edits.append(dict(page=i+1,changes=changes,notes_changed=("notes" in p and
+                          (mode!="edit" or notes(slide)!=initial["pages"][i]["notes"])),
                           keep_clear=zones))
     out.mkdir(parents=True,exist_ok=False)
     file=out/"presentation.pptx"
@@ -431,6 +478,7 @@ def make(plan_file,out):
         package["added_bindings"]=list((structural(package)-structural(source_package)).elements())
     save(out/"package-check.json",package)
     actual=inventory(file)
+    saved=Presentation(str(file))
     expected=inventory(template)
     ensure(len(actual["pages"])==len(plan["pages"]),"rendered slide count mismatch")
     def core(parts):
@@ -446,6 +494,7 @@ def make(plan_file,out):
     for i,(slide,p) in enumerate(zip(actual["pages"],plan["pages"])):
         ensure(len(set(s["id"] for s in slide["shapes"]))==len(slide["shapes"]),"duplicate shape ID")
         if mode=="build":
+            issues.extend(revision.overlaps(slide,edits[i]["keep_clear"],p.get("allow_overlap",[])))
             for item,change in zip(p["items"],edits[i]["changes"]):
                 if item["kind"]!="paper_figure":continue
                 target=next(v for v in slide["shapes"] if v["id"]==change["id"])
@@ -461,6 +510,19 @@ def make(plan_file,out):
             targets={op["id"] for op in p.get("edits",[])}
             rest=lambda page:[s for s in page["shapes"] if s["id"] not in targets]
             ensure(rest(before)==rest(slide),"untargeted object changed")
+            ensure(slide["hidden"]==before["hidden"] and slide["layout"]==before["layout"],"slide metadata changed")
+            for change in reversed(edits[i]["changes"]):
+                key=change["before"]["id"]
+                if key not in targets:
+                    continue
+                targets.remove(key)
+                actual_shape=by_id(saved.slides[i],key)
+                ensure(info(actual_shape)==change["after"],"saved object differs from edit")
+                if "xlsx_sha256" in change:
+                    book=actual_shape.chart.part.chart_workbook.xlsx_part.blob
+                    ensure(hashlib.sha256(book).hexdigest()==change["xlsx_sha256"],"saved workbook drift")
+            if "notes" in p:
+                ensure(slide["notes"]==p["notes"],"saved notes differ from plan")
             if "notes" not in p:
                 ensure(before["notes"]==slide["notes"],"notes changed")
         if mode=="transfer":
@@ -485,8 +547,16 @@ def make(plan_file,out):
     issues.extend([v["slide"],v["object"],"cited value conflicts: "+v["label"]]
                   for v in tracked if v["status"]=="conflict")
     previous=stale(initial["pages"],actual["pages"]) if mode=="edit" else []
-    issues.extend([v["slide"],v["object"],"check previous value "+v["old"]+" in "+v["excerpt"]] for v in previous)
-    issues.extend(workbook_review(pres))
+    for v in previous:
+        kept=plan["pages"][v["slide"]-1].get("keep_previous",[])
+        reasons=[k["reason"] for k in kept if k.get("object")==v["object"] and
+                 k.get("excerpt")==v["excerpt"] and str(k.get("old"))==v["old"]
+                 and isinstance(k.get("reason"),str) and k["reason"].strip()]
+        if reasons:
+            v["retained_because"]=reasons[0]
+        else:
+            issues.append([v["slide"],v["object"],"check previous value "+v["old"]+" in "+v["excerpt"]])
+    issues.extend(workbook_review(saved))
     pacing=[]
     for n,(page,slide) in enumerate(zip(plan["pages"],actual["pages"]),1):
         notes_text=slide["notes"]

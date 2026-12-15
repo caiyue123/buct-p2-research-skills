@@ -38,6 +38,7 @@ def check(case_file,root):
     errors=[]
     notes=[]
     fingerprints={}
+    counts={}
     def artifact(s,key):
         if not isinstance(s,str) or not s.strip():
             errors.append(key+" must be a file path")
@@ -47,6 +48,9 @@ def check(case_file,root):
             errors.append(f"file missing, empty or outside delivery folder: {s}")
             return
         ext=p.suffix.lower()
+        if key=="editable_source" and ext!=".pptx" or key=="export_artifact" and ext!=".pdf":
+            errors.append(key+" unexpected artifact format")
+            return
         fingerprints[str(p.relative_to(root.resolve()))]=hashlib.sha256(p.read_bytes()).hexdigest()
         if ext==".json":
             load(p)
@@ -70,7 +74,8 @@ def check(case_file,root):
                         if not len(doc) or doc.needs_pass:
                             errors.append("inaccessible PDF "+key)
             else:
-                if not len(PdfReader(str(p)).pages):
+                counts[key]=len(PdfReader(str(p)).pages)
+                if not counts[key]:
                     errors.append("empty PDF "+key)
         if ext==".pptx":
             if not zipfile.is_zipfile(p):
@@ -82,6 +87,7 @@ def check(case_file,root):
                     errors.append("corrupt PPTX "+key)
                 else:
                     slides=ET.fromstring(z.read("ppt/presentation.xml")).findall(".//{*}sldId")
+                    counts[key]=len(slides)
                     relfile="ppt/_rels/presentation.xml.rels"
                     if not slides or relfile not in files:
                         errors.append("empty presentation "+key)
@@ -111,8 +117,10 @@ def check(case_file,root):
             for item in spec:
                 if isinstance(item,str) and item not in data:
                     errors.append("missing "+path+item)
-                elif isinstance(item,str) and item in ("editable_source","export_artifact") and isinstance(data[item],str):
+                elif isinstance(item,str) and item in ("editable_source","export_artifact"):
                     artifact(data[item],path+item)
+                elif isinstance(item,str) and item=="content_map" and (not isinstance(data[item],(list,dict)) or not data[item]):
+                    errors.append("empty or invalid page evidence")
                 elif isinstance(item,dict) and ("name" in item or "key" in item):
                     fields(data,{item.get("name",item.get("key")):item},path)
                 elif not isinstance(item,str):
@@ -186,6 +194,33 @@ def check(case_file,root):
             else:
                 notes.append("inspect field constraints "+loc)
     fields(result,case["output_contract"],"")
+    n=counts.get("editable_source")
+    public=set(("case_id","status","editable_source","export_artifact","content_map","compliance_checks","exceptions"))
+    if case["output_contract"] and isinstance(case["output_contract"],list) and all(
+            isinstance(k,str) for k in case["output_contract"]) and set(case["output_contract"])==public:
+        for key in ("case_id","status","compliance_checks"):
+            if not result.get(key):
+                errors.append("missing details "+key)
+        if not isinstance(result.get("exceptions"),list):
+            errors.append("exceptions must be a list for this interface")
+    if n and counts.get("export_artifact",n)!=n:
+        errors.append("source and PDF page counts differ")
+    mapping=result.get("content_map")
+    if n and isinstance(mapping,list):
+        if len(mapping)!=n or not all(isinstance(x,dict) and x for x in mapping):
+            errors.append("incomplete content_map")
+        elif any("slide" in x for x in mapping) and [x.get("slide") for x in mapping]!=list(range(1,n+1)):
+            errors.append("content_map order or coverage mismatch")
+        elif any("sources" in x or "claim" in x for x in mapping):
+            for i,entry in enumerate(mapping,1):
+                if not entry.get("sources") or not str(entry.get("claim") or "").strip():
+                    errors.append("missing evidence or claim on page "+str(i))
+    checks=result.get("compliance_checks")
+    if isinstance(checks,dict):
+        for name,field in [("editable_source","pptx_sha256"),("export_artifact","pdf_sha256")]:
+            if field in checks and (not isinstance(result.get(name),str) or
+                                    checks[field]!=fingerprints.get(result[name])):
+                errors.append("stale "+field)
     if errors:
         raise ValueError(" | ".join(errors))
     return {"case_id":case["case_id"],"basic_checks":True,"manual_review":notes,"sha256":fingerprints}

@@ -37,7 +37,18 @@ def check(plan_path,original_pdf,folder):
         bounds=m.getbbox()
         count=m.width*m.height-m.histogram()[0]
         other=m.copy()
+        missing=[]
         sx,sy=m.width/a["size"][0],m.height/a["size"][1]
+        for key in sorted(targets & changed):
+            box=after[key].get("box")
+            if box:
+                x,y,w,h=box
+                region=(max(0,math.floor(x*sx)),max(0,math.floor(y*sy)),
+                        min(m.width,math.ceil((x+w)*sx)),min(m.height,math.ceil((y+h)*sy)))
+                if region[2]<=region[0] or region[3]<=region[1] or not m.crop(region).getbbox():
+                    missing.append(key)
+            else:
+                missing.append(key)
         for group in (before,after):
             for key in targets:
                 box=group.get(key,{}).get("box")
@@ -47,6 +58,7 @@ def check(plan_path,original_pdf,folder):
         outside=m.width*m.height-other.histogram()[0]
         result.append(dict(slide=i,changed=sorted(changed),unexpected=sorted(changed-targets),unobserved=sorted(targets-changed),
                            different_pixels=count,review_box=bounds,unexpected_visual_drift=bool(outside),
+                           no_visible_delta=missing,notes_changed=old["notes"]!=new["notes"],
                            outside_target_pixels=outside,outside_review_box=other.getbbox(),
                            unexpected_notes_change=("notes" not in p and old["notes"]!=new["notes"])))
     return result

@@ -5,6 +5,46 @@ import argparse
 import tempfile
 import subprocess
 import shutil
+import re
+import xml.etree.ElementTree as ET
+from decimal import Decimal
+
+
+def pdf_words(pdf):
+    if not shutil.which("pdftotext"):
+        return None
+    try:
+        data=subprocess.run(["pdftotext","-bbox",str(pdf),"-"],capture_output=True,timeout=50,check=True)
+        return ET.fromstring(data.stdout).findall(".//{*}page")
+    except (ET.ParseError,subprocess.SubprocessError,OSError):
+        return None
+
+
+def check_labels(changes,boxes,size,slide,problems):
+    for change in changes:
+        if not change.get("points"):
+            continue
+        obj=change["after"]
+        if boxes is None or len(boxes)<slide or not obj.get("box"):
+            problems.append([slide,obj["id"],"review chart labels on PDF manually"])
+            continue
+        page=boxes[slide-1]
+        x,y,w,h=obj["box"]
+        nums=[]
+        for word in page.findall(".//{*}word"):
+            def center(axis,extent,dim):
+                return sum(float(word.get(axis+v)) for v in ("Min","Max"))*.5*extent/float(page.get(dim))
+            a,b=center("x",size[0],"width"),center("y",size[1],"height")
+            if x<=a<=x+w and y<=b<=y+h:
+                raw=(word.text or "").replace("−","-").strip()
+                if re.fullmatch(r"[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[Ee][+-]?\d+)?%?",raw):
+                    nums.append(Decimal(raw.rstrip("%").replace(",",""))/(100 if raw.endswith("%") else 1))
+        for point in change["points"]:
+            v=Decimal(str(point["new"]))
+            if point["visible_label"] and v not in nums:
+                problems.append([slide,obj["id"],"changed data label not found in chart",point["category"],str(v)])
+            elif point["visible_label"]:
+                nums.remove(v)
 
 
 def render(folder):
@@ -40,7 +80,9 @@ def inspect(plan,folder,base=None):
     saved=load(folder/"package-check.json")
     ensure(all(saved.get(k)==v for k,v in verify.items()),"package report is stale")
     pages=extract(pdf)
-    slides=inventory(source)["pages"]
+    current=inventory(source)
+    slides=current["pages"]
+    boxes=pdf_words(pdf) if plan["mode"]=="edit" else None
     ensure(len(slides)==len(pages)==plan["count"],"PDF page count mismatch")
     problems=list(audit["exceptions"])
     mapping=[]
@@ -51,10 +93,15 @@ def inspect(plan,folder,base=None):
         if not norm(text) or "\ufffd" in text:
             problems.append([i,"image-only, broken or unreadable PDF text"])
         expected=p.get("must_show",[])
+        check_labels(audit["changes"][i-1]["changes"],boxes,current["size"],i,problems)
         for key in expected:
             if not norm(key) or norm(key) not in norm(text):
                 problems.append([i,"missing render anchor",key])
         for s in slide["shapes"]:
+            for row in s.get("table",[]):
+                for val in row:
+                    if norm(val) and norm(val) not in norm(text):
+                        problems.append([i,s["id"],"missing rendered table text",val])
             if any(norm(line) and norm(line) not in norm(text) for line in s.get("text","").splitlines()):
                 problems.append([i,"recheck rendered text against shape",s["id"]])
         mapping.append(dict(slide=i,claim=p["claim"],sources=p["sources"],seconds=p["seconds"],
@@ -64,6 +111,11 @@ def inspect(plan,folder,base=None):
                content_map=mapping,compliance_checks=dict(pages=len(pages),pptx_sha256=sha(source),pdf_sha256=sha(pdf),
                duration_seconds=sum(p["seconds"] for p in plan["pages"]),manual_visual_review="pending"),
                exceptions=problems)
+    review=load(folder/"evidence-check.json")
+    draft["compliance_checks"].update(semantic_review=review["unresolved"],pacing=review["pacing"],
+                                     previous_values=review["previous_values"],plan_hash=audit["plan_hash"],
+                                     start_sha256=audit["input_sha256"],template_sha256=audit["template_sha256"],
+                                     mode=plan["mode"],audience=plan["audience"])
     save(folder/"result-draft.json",draft)
     return draft
 
@@ -73,8 +125,19 @@ if __name__=="__main__":
     parser.add_argument("plan",type=Path)
     parser.add_argument("folder",type=Path)
     parser.add_argument("--export",action="store_true")
+    parser.add_argument("--before",type=Path,help="start deck PDF made with the same renderer")
     args=parser.parse_args()
     if args.export:
         render(args.folder)
     result=inspect(load(args.plan),args.folder,args.plan.parent)
+    if args.before:
+        import delta
+        diff=delta.check(args.plan,args.before,args.folder)
+        save(args.folder/"differences.json",diff)
+        result["compliance_checks"].update(differences=diff,before_pdf_sha256=sha(args.before))
+        for row in diff:
+            for key in ("unexpected","unobserved","no_visible_delta","unexpected_visual_drift","unexpected_notes_change"):
+                if row[key]:
+                    result["exceptions"].append([row["slide"],key,row[key]])
+        save(args.folder/"result-draft.json",result)
     print("manual page review still required; flags:",result["exceptions"])

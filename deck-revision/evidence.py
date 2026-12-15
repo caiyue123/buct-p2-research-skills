@@ -6,7 +6,39 @@ from collections import defaultdict
 
 NUM = r"[-+−]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[Ee][+-]?\d+)?"
 VAL = re.compile(r"(?<![A-Za-z0-9_.])("+NUM+r")(?!\d)")
-PAIR = re.compile(r"(?:^|[;；。！？\n,，]|\.\s+)\s*([^;；。！？\n:：=,，]{1,66}?)\s*(?:[:：=]|为|是|\bis\b|\bwas\b)\s*("+NUM+r")\s*(%|％|‰|°C|[A-Za-zµμ]+(?:/[A-Za-zµμ]+)?)?", re.I)
+UNIT = r"[A-Za-z%％‰°µμΩÅ]+(?:\^?[−+-]?\d+|[⁻⁺⁰¹²³⁴⁵⁶⁷⁸⁹]+)?"
+PAIR = re.compile(r"(?:^|[;；。！？\n,，]|\.\s+)\s*([^;；。！？\n:：=,，]{1,66}?)\s*(?:[:：=]|为|是|\bis\b|\bwas\b)\s*("+NUM+r")\s*("+UNIT+r"(?:\s*[*/·⋅]\s*"+UNIT+r")*)?",re.I)
+
+
+def unit_key(u):
+    return re.sub(r"\s+","",u).replace("％","%").replace("μ","µ").replace("⋅","·")
+
+
+def canonical(n,u):
+    # Only exact conversions for this closed vocabulary. Never guess from a unit prefix.
+    scales={"N":("N",1),"kN":("N",1000),"mN":("N",".001"),"V":("V",1),
+            "mV":("V",".001"),"µV":("V",".000001"),"m²":("m²",1),"m³":("m³",1),
+            "m^2":("m²",1),"m^3":("m³",1),"mg/L":("mg/L",1),"mg·L⁻¹":("mg/L",1),
+            "mg/mL":("mg/L",1000),"mg·mL⁻¹":("mg/L",1000)}
+    if u in scales:
+        dim,factor=scales[u]
+        return n*Decimal(factor),dim
+    if u in {"%","‰","°C","K","s","ms","min","h","Pa","kPa","MPa","Hz","kg","g","mg","µg",
+             "m","mm","nm","µm","km","L","mL","µL","W","A","mA","J","mol","M","mM","Ω"}:
+        return n,u
+    return None
+
+
+def compare(v,u,targets):
+    if not targets or not u:
+        return "review"
+    found=canonical(v,u)
+    refs=[canonical(n,s) for n,s in targets]
+    if found is None or None in refs:
+        return "review"
+    if found not in refs:
+        return "conflict"
+    return "match" if len(targets)==1 else "review"
 
 def dec(v):
     return Decimal(str(v).replace(",","").replace("−","-"))
@@ -15,7 +47,10 @@ def pairs(text):
     for m in PAIR.finditer(str(text)):
         # Do not absorb an introductory sentence before the first attributed value.
         key=" ".join(re.split(r"\.\s+",m[1])[-1].casefold().split())
-        yield key,dec(m[2]),(m[3] or "").replace("％","%").replace("μ","µ")
+        u=unit_key(m[3] or "")
+        if re.match(r"\s*(?:[/·⋅*^]|[A-Za-zµμ]+[⁻⁺⁰¹²³⁴⁵⁶⁷⁸⁹])",str(text)[m.end():]):
+            u+="?"
+        yield key,dec(m[2]),u
 
 def fields(slide):
     yield "notes",slide["notes"]
@@ -37,10 +72,9 @@ def citations(page,slide):
     for obj,text in [("claim",page["claim"]),*fields(slide)]:
         for k,v,u in pairs(text):
             targets=expectations.get(k,set())
-            match=(len(targets)==1 and (v,u) in targets)
             tested.append(dict(object=obj,label=k,value=str(v),unit=u,
                 expected=sorted((str(n),s) for n,s in targets),
-                status="match" if match else ("conflict" if targets and (v,u) not in targets else "review")))
+                status=compare(v,u,targets)))
     for shape in slide["shapes"]:
         chart=shape.get("chart",{})
         for label,values in chart.get("series",[]):
@@ -49,16 +83,13 @@ def citations(page,slide):
                     continue
                 key=str(group).casefold().strip()
                 expect=expectations.get(key,set())
-                if expect:
-                    axis=shape.get("axis_label","").replace("μ","µ")
-                    unit=re.search(r"[（(]([^()（）]+)[）)]\s*$",axis)
-                    available=[u for x,u in expect if x==dec(v)]
-                    state="conflict" if not available else "check units"
-                    if available and unit and all(available):
-                        state=("match" if len(expect)==1 else "review") if unit[1].strip() in available else "conflict"
-                    tested.append(dict(object=shape["id"],label=group,series=label,value=str(v),
-                        expected=sorted((str(x),u) for x,u in expect),
-                        axis=axis,status=state))
+                axis=shape.get("axis_label","").replace("μ","µ")
+                unit=re.search(r"[（(]([^()（）]+)[）)]\s*$",axis)
+                state=compare(dec(v),unit_key(unit[1] if unit else axis),expect)
+                tested.append(dict(object=shape["id"],label=group,series=label,value=str(v),
+                    expected=sorted((str(x),u) for x,u in expect),axis=axis,status=state))
+    if not any(t["object"]=="claim" for t in tested):
+        tested.append(dict(object="claim",status="review",reason="verify meaning and scope",excerpt=page["claim"]))
     return tested
 
 def stale(initial,slides):
@@ -87,6 +118,15 @@ def stale(initial,slides):
                         changes.add((dec(x),dec(y),"",old["page"],key))
     findings=[]
     for slide in slides:
+        for sp in slide["shapes"]:
+            chart=sp.get("chart",{})
+            for name,values in chart.get("series",[]):
+                for category,value in zip(chart.get("categories",[]),values):
+                    for old,new,group,source,field in sorted(changes):
+                        if value is None or dec(value)!=old or (group and category!=group):
+                            continue
+                        findings.append(dict(slide=slide["page"],object=sp["id"],from_slide=source,
+                            field=field,group=category,old=str(old),new=str(new),excerpt=f"{name} / {category}: {value}"))
         for key,text in fields(slide):
             for m in VAL.finditer(text):
                 for old,new,group,source,field in sorted(changes):
@@ -94,7 +134,8 @@ def stale(initial,slides):
                         continue
                     findings.append(dict(slide=slide["page"],object=key,from_slide=source,field=field,
                                   group=group,old=str(old),new=str(new),excerpt=text[max(0,m.start()-36):m.end()+36]))
-    return findings
+    return list({(f["slide"],f["object"],dec(f["old"]),dec(f["new"]),f["excerpt"]):f
+                 for f in findings}.values())
 
 def workbook_review(presentation):
     """Check a simple category chart against the embedded native workbook, not just the cache."""
