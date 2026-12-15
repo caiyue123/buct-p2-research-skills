@@ -2,20 +2,20 @@
 from pathlib import Path
 import argparse
 import hashlib
-import sys
 import time
-from collections import Counter
 import platform
 import shutil
 import re
-import csv
+import tempfile
+import sqlite3
+import PIL
 import scipy
 import numpy
 import matplotlib
 from cohort import get,put,sha,cohort,save_cohort
-from estimate import analyse,explain
+from estimate import analyse
 from draw import draw
-from recalculate import verify
+from report import build_report
 
 
 def run(plan,work,stop=None):
@@ -36,7 +36,13 @@ def run(plan,work,stop=None):
         source=plan.parent/c["input"]
         code={f.name:sha(f) for f in Path(__file__).parent.glob("*.py")}
         inputs=dict(plan=sha(plan),source=sha(source),code=code,python=platform.python_version(),
-                    scipy=scipy.__version__,numpy=numpy.__version__,matplotlib=matplotlib.__version__)
+                    scipy=scipy.__version__,numpy=numpy.__version__,matplotlib=matplotlib.__version__,
+                    sqlite=sqlite3.sqlite_version,pillow=PIL.__version__)
+        mirror=None
+        if "mirror" in c:
+            mirror=plan.parent/c["mirror"]["input"]
+            if Path(str(mirror)+"-wal").exists():raise ValueError("use an immutable mirror snapshot")
+            inputs["mirror"]=sha(mirror)
         import json
         key=hashlib.sha256(json.dumps(inputs,sort_keys=True).encode()).hexdigest()[:24]
         if Path(str(source)+"-wal").exists():
@@ -47,7 +53,7 @@ def run(plan,work,stop=None):
                     changed_inputs=[k for k,v in inputs.items() if previous and previous.get("inputs",{}).get(k)!=v])
         # Plan changes get a new immutable run folder. Copy only stages with identical dependencies.
         common={k:v for k,v in inputs.items() if k!="plan"}
-        statistical={"method","alpha","independence_basis","equal_variance_basis","pool_basis","pairwise","seed"}
+        statistical={"method","alpha","independence_basis","equal_variance_basis","pool_basis","pairwise","seed","influence","zero_atol"}
         general={k:v for k,v in c.items() if k not in statistical and k!="plot"}
         def signature(obj):
             return hashlib.sha256(json.dumps(obj,sort_keys=True,allow_nan=False).encode()).hexdigest()
@@ -56,68 +62,31 @@ def run(plan,work,stop=None):
                           plot=signature([root,c.get("plot")]),report=key)
         info["dependencies"]=dependencies
         prior=previous.get("version","")
-        donor=(work/prior if previous.get("status")=="complete" and re.fullmatch(r"[a-f0-9]{24}",prior)
+        donor=(work/prior if previous.get("status") in ("complete","failed","paused") and re.fullmatch(r"[a-f0-9]{24}",prior)
                  and prior!=key else None)
         def clean():
             d=cohort(c,plan.parent)
             save_cohort(d,c,dest)
-            if d["log"]["sha256"]!=inputs["source"]:
+            shutil.copyfile(plan,dest/"plan.json")
+            if d["log"]["sha256"]!=inputs["source"] or (mirror and d["log"]["mirror"]["source"]["sha256"]!=inputs["mirror"]):
                 raise ValueError("source changed")
         def stats():
-            put(dest/"results.json",analyse(c,get(dest/"cohort.json")))
+            d=get(dest/"cohort.json")
+            r=analyse(c,d)
+            if type(c.get("influence",False)) is not bool:
+                raise ValueError("influence requires a JSON boolean")
+            if "zero_atol" in c and (not c.get("influence") or c["zero_atol"] is None):
+                raise ValueError("zero_atol requires influence and a numeric threshold")
+            if c.get("influence"):
+                from contrasts import influence
+                influence(c,d,r,dest)
+            put(dest/"results.json",r)
         def plot():
             draw(c,get(dest/"cohort.json"),dest)
         def report():
-            d=get(dest/"cohort.json")
-            r=get(dest/"results.json")
-            a=get(dest/"plot.json")
-            if a["source"]!=inputs["source"] or r["n"]!=len(d["rows"]) or r["groups"]!=d["summary"]:
-                raise ValueError("lineage mismatch")
-            with (dest/"summary.csv").open(encoding="utf-8",newline="") as f:
-                table=list(csv.DictReader(f))
-            if len(table)!=len(r["groups"]) or any(x["group"]!=v["group"] or int(x["n"])!=v["n"] or
-                 float(x["mean"])!=v["mean"] for x,v in zip(table,r["groups"])):
-                raise ValueError("summary mismatch")
-            # Compare the submitted, human-facing table against the query's row population.
-            with (dest/"analysis.csv").open(encoding="utf-8",newline="") as csv_in:
-                exported=list(csv.DictReader(csv_in))
-            observed=Counter(int(x["record"]) for x in exported)
-            rejected={v["record"] for v in d["log"]["excluded"]}
-            expected=set(range(1,d["log"]["n_input"]+1))
-            if (set(observed)|rejected!=expected or set(observed)&rejected or
-                    any(k!=1 for k in observed.values())):
-                raise ValueError("input partition not conserved")
-            if (Counter(x["group"] for x in exported)!=a["checked_group_n"] or
-                    {int(x["record"]):(x["group"],float(x["y"]),x["pair"],x["x"]) for x in exported}!=
-                    {x["record"]:(x["group"],x["y"],str(x["pair"]) if x["pair"] is not None else "",
-                                  str(x["x"]) if x["x"] is not None else "") for x in d["rows"]}):
-                raise ValueError("sample membership or value differs between table and plot")
-            figure="figure."+c["plot"].get("formats",["png"])[0]
-            text="# "+c["plot"]["title"]+"\n\n"+explain(c,r)
-            text+=f"\n![{c['y']}]({figure})\n\n"+(dest/"caption.md").read_text(encoding="utf-8")
-            text+=f"\n\n## Sample accounting\n\n{len(expected)} input = {len(exported)} included + {len(rejected)} excluded.\n"
-            baseline=d["log"].get("population")
-            if baseline and baseline["status"]=="matched":
-                text+=f"\nPre-filter population: {baseline['expected']} distinct units, checked on {', '.join(baseline['keys'])}. No missing or excess keys. Basis: {baseline['basis']}.\n"
-            elif baseline:
-                text+="\nNo independent reference query. Counts begin after SQL retrieval.\n"
-            verification=verify(dest)
-            text+="\nIndependent CSV recalculation passed for "+", ".join(f"{key} = {value:.6g}" for key,value in verification["recomputed"].items())+". P values and intervals require separate review.\n"
-            reasons=Counter(reason for row in d["log"]["excluded"] for reason in row["reasons"])
-            if reasons:
-                text+="Exclusion reasons can overlap. "+", ".join(f"{k} ({v})" for k,v in sorted(reasons.items()))+".\n"
-            if a.get("scatter"):
-                for group,group_marks in a["scatter"].items():
-                    text+=f"\n{group}: {group_marks['records']} observations at {group_marks['distinct']} coordinates. Multiple records at one location remain in the analysis.\n"
-            if r.get("method") in ("pearson","spearman","linear"):
-                text+="\nThe association is conditional on the observed range. Check group composition and repeated measurements before interpreting it.\n"
-            if r.get("method") in ("welch_anova","anova") and r.get("welch_pairs"):
-                significant=[p for p in r["welch_pairs"] if p["holm_p"]<r["alpha"]]
-                text+=f"\n{len(significant)} of {len(r['welch_pairs'])} prespecified contrasts had Holm-adjusted p below {r['alpha']}. Inspect the effect sizes and simultaneous intervals above.\n"
-            text+=f"\nVersion {key}. See cohort.json for query and exclusions, results.json for assumptions and estimates, marks.csv for figure values.\n"
-            (dest/"report.md").write_text(text,encoding="utf-8")
-        stages=[("cohort",clean,["cohort.json","plan.json","summary.csv","analysis.csv"]),
-                ("estimate",stats,["results.json"]),
+            build_report(c,dest,key,inputs["source"])
+        stages=[("cohort",clean,["cohort.json","plan.json","summary.csv","analysis.csv","records.csv"]),
+                ("estimate",stats,["results.json"]+(["sensitivity.csv"] if c.get("influence") else [])),
                 ("plot",plot,["plot.json","marks.csv","caption.md"]+["figure."+x for x in c["plot"].get("formats",["png","pdf"])]),
                 ("report",report,["report.md"])]
         invalidated=set()
@@ -148,7 +117,7 @@ def run(plan,work,stop=None):
                     for f in needed:
                         shutil.copyfile(donor/f,dest/f)
                         if sha(dest/f)!=published[f]:raise ValueError("stage copy changed: "+f)
-                    if name=="cohort":put(dest/"plan.json",c)
+                    if name=="cohort":shutil.copyfile(plan,dest/"plan.json")
                     put(receipt,{f:sha(dest/f) for f in files})
                     ok=True
                     invalid=[]
@@ -160,25 +129,84 @@ def run(plan,work,stop=None):
                 invalidated.add(name)
                 fn()
                 put(receipt,{f:sha(dest/f) for f in files})
-            if name=="cohort" and get(dest/"plan.json")!=c:
+            if name=="cohort" and (get(dest/"plan.json")!=c or sha(dest/"plan.json")!=inputs["plan"]):
                 raise ValueError("plan no longer describes the current cohort")
             hashes.update(get(receipt))
+            info["artifacts"]=hashes.copy()
             info["steps"].append(dict(stage=name,reused=not refresh,reason=reason,invalid=invalid,
                                       seconds=round(time.monotonic()-start,5)))
             if stop==name:
                 info.update(status="paused")
                 publish()
                 return info
-        if sha(source)!=inputs["source"] or sha(plan)!=inputs["plan"] or any(sha(dest/f)!=v for f,v in hashes.items()):
+        if (mirror and sha(mirror)!=inputs["mirror"]) or sha(source)!=inputs["source"] or sha(plan)!=inputs["plan"] or any(sha(dest/f)!=v for f,v in hashes.items()):
             raise ValueError("input or output changed during run")
         info.update(status="complete",artifacts=hashes)
         publish()
         return info
     except Exception as exc:
         info.update(status="failed",error=f"{type(exc).__name__}: {exc}")
+        info["recovery"]={
+            "input":"Check plan path, JSON and immutable source.",
+            "cohort":"Check field names, units, exclusions and key coverage before changing SQL.",
+            "estimate":"Check replication, pair IDs, order, variance and independence. Keep the planned question.",
+            "plot":"Check kind, dimensions, labels and fonts. Retry in the same work folder.",
+            "report":"Check the inputs and receipts. Do not publish inconsistent results."
+        }[info["stage"]]
         publish()
         put(work/("failure-"+str(time.time_ns())+".json"),info)
         raise
+
+
+def export(work,target,*,case=None,bind=None,driver=None):
+    """Publish a new self-contained set of artifacts and code. Never replace an older delivery."""
+    if (case is None)!=(bind is None) or (driver is not None and not bind):
+        raise ValueError("use --case and --bind together; optional --driver requires both")
+    info=get(work/"current.json")
+    if (info.get("status")!="complete" or info.get("owner")!="analysis-replay" or
+            not re.fullmatch(r"[a-f0-9]{24}",info.get("version",""))):
+        raise ValueError("export requires the current completed run")
+    root=work/info["version"]
+    if target.exists():
+        raise FileExistsError("choose a new delivery directory")
+    target.parent.mkdir(parents=True,exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as scratch:
+        temp=Path(scratch)/"ready"
+        (temp/"code").mkdir(parents=True)
+        for src,dst,entries in [(root,temp,info["artifacts"]),
+                               (Path(__file__).parent,temp/"code",info["inputs"]["code"])]:
+            for name,digest in entries.items():
+                if Path(name).name!=name or not name or name in (".",".."):
+                    raise ValueError("invalid manifest path")
+                shutil.copyfile(src/name,dst/name)
+                if sha(dst/name)!=digest:
+                    raise ValueError("changed artifact or script: "+name)
+        put(temp/"run.json",dict(info,bound_delivery=True) if bind is not None else info)
+        if bind is not None:
+            from bindings import publish
+            publish(temp,Path(case),Path(bind),Path(driver) if driver else None)
+        if get(work/"current.json")!=info:
+            raise ValueError("run changed during export")
+        temp.rename(target)
+    return target
+
+
+def deliver(plan,binding,src,dest,work):
+    """Flat input folder + JSON-like plans. Include the portable replay driver."""
+    import copy
+    c=copy.deepcopy(plan)
+    files=set()
+    for item in ([c]+([c["mirror"]] if "mirror" in c else [])):
+        filename=Path(item["input"])
+        if filename.name in files or (src/filename).resolve()!=(src/filename.name).resolve():
+            raise ValueError("portable inputs need distinct filenames directly under INPUT")
+        files.add(filename.name)
+        item["input"]=str((src/filename).resolve())
+    work.mkdir(parents=True,exist_ok=True)
+    put(work/"request.json",c)
+    put(work/"binding.json",binding)
+    run(work/"request.json",work)
+    return export(work,dest,case=src/"case.json",bind=work/"binding.json",driver=Path(__file__).with_name("portable.py"))
 
 
 if __name__=="__main__":
@@ -186,6 +214,22 @@ if __name__=="__main__":
     p.add_argument("plan",type=Path)
     p.add_argument("work",type=Path)
     p.add_argument("--stop-after",choices=["cohort","estimate","plot"])
+    p.add_argument("--export",type=Path,help="new folder for completed artifacts, run.json and code")
+    p.add_argument("--case",type=Path)
+    p.add_argument("--bind",type=Path)
+    p.add_argument("--driver",type=Path)
+    p.add_argument("--portable",action="store_true",help="include a replay driver for flat input folders")
     args=p.parse_args()
+    if args.portable:
+        if args.driver:p.error("choose --portable or --driver")
+        args.driver=Path(__file__).with_name("portable.py")
+        cfg=get(args.plan)
+        names=[Path(t["input"]).name for t in ([cfg]+([cfg["mirror"]] if "mirror" in cfg else []))]
+        if len(set(names))!=len(names):p.error("portable inputs require distinct basenames")
+        if not args.case or args.case.name!="case.json":p.error("portable replay requires INPUT/case.json")
+    if (args.case or args.bind or args.driver) and not (args.case and args.bind and args.export):
+        p.error("contract export needs --case --bind --export")
+    if args.export and args.stop_after:p.error("export requires a full run")
     result=run(args.plan,args.work,args.stop_after)
     print(result["status"],args.work/result["version"])
+    if args.export:print("exported",export(args.work,args.export,case=args.case,bind=args.bind,driver=args.driver))

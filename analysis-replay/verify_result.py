@@ -185,10 +185,46 @@ def check(case_file,root):
                         errors.append("number out of range "+loc)
             else:
                 notes.append("inspect field constraints "+loc)
-    fields(result,case["output_contract"],"")
+    contract=case["output_contract"]
+    if isinstance(contract,dict) and "result.json" in contract and isinstance(contract["result.json"],(dict,list)):
+        def described(obj,spec,loc):
+            if not isinstance(obj,dict):
+                errors.append("expected object "+loc)
+                return
+            for k,v in spec.items():
+                if k not in obj:errors.append("missing "+loc+k)
+                elif isinstance(v,dict) and "type" not in v:described(obj[k],v,loc+k+".")
+                elif isinstance(v,dict):fields(obj,{k:v},loc)
+        section=contract["result.json"]
+        if isinstance(section,dict) and "properties" not in section and "required" not in section:
+            described(result,section,"")
+        else:fields(result,section,"")
+        for k,v in contract.items():
+            if k=="result.json":continue
+            if Path(k).suffix.lower() not in (".csv",".json",".md",".txt",".png",".pdf",".svg",".py",".jpg",".xlsx",".tsv"):
+                notes.append("inspect clause "+k)
+                continue
+            artifact(k,k)
+            f=root/k
+            if k.lower().endswith(".csv") and isinstance(v,dict) and f.resolve().is_relative_to(root.resolve()) and f.is_file():
+                import csv
+                with f.open(encoding="utf-8-sig",newline="") as stream:
+                    header=next(csv.reader(stream),[])
+                required=v.get("columns",list(v))
+                if isinstance(required,list) and all(isinstance(col,str) for col in required):
+                    if len(header)!=len(set(header)) or not set(required)<=set(header):errors.append("check table columns "+k)
+    else:fields(result,contract,"")
     if errors:
         raise ValueError(" | ".join(errors))
-    return {"case_id":case["case_id"],"basic_checks":True,"manual_review":notes,"sha256":fingerprints}
+    bound=[]
+    if (root/"evidence-map.json").exists():
+        from bindings import verify
+        bound=verify(root,case_file,result)
+    elif (root/"run.json").exists() and (root/"results.json").exists():
+        if load(root/"run.json").get("bound_delivery"):
+            raise ValueError("missing evidence-map.json for bound delivery")
+        notes.append("No evidence map. Independently check result fields, units, counts and file roles.")
+    return {"case_id":case["case_id"],"basic_checks":True,"bound_fields":bound,"manual_review":notes,"sha256":fingerprints}
 
 
 if __name__=="__main__":

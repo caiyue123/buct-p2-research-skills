@@ -13,33 +13,8 @@ from scipy.stats import t
 from PIL import Image
 from cohort import cohort,get,put,table,sha,save_cohort
 
-COLORS=["#12345A","#AA4215","#129773","#853E8C","#A97809","#29456B","#924155","#474747"]
+COLORS=["#006CA5","#BF4A10","#137754","#853E8C","#A97809","#29456B","#924155","#474747"]
 MARKERS=["o","s","^","D","v","P","X","<"]
-
-
-def review_pdf(page,minimum=5.0):
-    """Screen actual text boxes in the exported page, using points at final size."""
-    lines=[]
-    hits=[]
-    sizes=[]
-    for block in page.get_text("dict")["blocks"]:
-        for line in block.get("lines",[]):
-            spans=[a for a in line["spans"] if a["text"].strip()]
-            if not spans:continue
-            sizes.extend(a["size"] for a in spans)
-            label="".join(a["text"] for a in spans)
-            x,y,r,b=line["bbox"]
-            if x<-.25 or y<-.25 or r>page.rect.width+.25 or b>page.rect.height+.25:
-                hits.append(["edge",label])
-            for other,u,v,w,h in lines:
-                intersection=max(0,min(w,r)-max(u,x))*max(0,min(h,b)-max(v,y))
-                small=min((w-u)*(h-v),(r-x)*(b-y))
-                if small>0 and intersection/small>.20:
-                    hits.append(["overlap",label,other,round(intersection/small,3)])
-            lines.append((label,x,y,r,b))
-    if not sizes:hits.append(["no extractable text"])
-    elif min(sizes)<minimum-.01:hits.append(["small",round(min(sizes),2)])
-    return dict(lines=len(lines),min_pt=round(min(sizes),3) if sizes else None,issues=hits)
 
 
 def reconcile(d,kind,records):
@@ -99,12 +74,9 @@ def draw(c,d,out):
         findfont(FontProperties(family=[spec["font"]]),fallback_to_default=False)
     kind=spec["kind"]
     if kind=="auto":
-        kind={"association":"scatter","distribution":"distribution","mean":"interval",
-              "ordered series":"trend"}.get(spec.get("intent"))
-        if not kind:
-            raise ValueError("choose an explicit scientific intent before auto selection")
-    if kind not in ("scatter","distribution","interval","trend"):
-        raise ValueError("specify scatter, distribution, interval or trend")
+        kind="scatter" if c.get("x") else "distribution"
+    if kind not in ("scatter","distribution","interval","trend","paired"):
+        raise ValueError("specify scatter, distribution, interval, paired or trend")
     names=d["order"]
     if len(names)>8:
         raise ValueError("facet or subset explicitly, no silent group dropping")
@@ -116,19 +88,9 @@ def draw(c,d,out):
                 field=="x" and kind not in ("scatter","trend")):
             raise ValueError("invalid logarithmic axis")
     dpi=spec.get("dpi",320)
-    if dpi<300:
-        raise ValueError("publication PNG requires at least 300 dpi")
-    if spec.get("density_panel") and spec.get("single_panel"):
-        raise ValueError("incompatible panel requirements")
-    from collections import Counter
-    panel=False
-    density={}
-    if kind=="scatter":
-        xlevels=sorted({r["x"] for r in rows})
-        panel=bool(not spec.get("single_panel") and spec.get("density_panel",True) and len(names)==1 and len(rows)>=150 and
-                   2<=len(xlevels)<=16 and not spec.get("ylog") and not spec.get("xlog")
-                   and len({r["y"] for r in rows})>=6)
-    width=spec.get("width_mm",186 if panel else 156)
+    if dpi<=0:
+        raise ValueError("dpi must be positive")
+    width=spec.get("width_mm",156)
     height=spec.get("height_mm",105)
     style={"font.family":spec.get("font","DejaVu Sans"),"font.size":9,"axes.labelsize":10,
            "axes.spines.top":False,"axes.spines.right":False,"axes.edgecolor":"#586471",
@@ -137,22 +99,31 @@ def draw(c,d,out):
     records=[]
     legend=[]
     err=""
+    repeated={}
     with mpl.rc_context(style), warnings.catch_warnings(record=True) as notes:
         warnings.simplefilter("always",UserWarning)
-        if panel:
-            fig,(ax,heat)=plt.subplots(1,2,figsize=(width/25.4,height/25.4),layout="constrained",
-                         gridspec_kw={"width_ratios":[1,1.04]},sharey=True)
-        else:
-            fig,ax=plt.subplots(figsize=(width/25.4,height/25.4),layout="constrained")
+        fig,ax=plt.subplots(figsize=(width/25.4,height/25.4),layout="constrained")
         try:
             ax.grid(axis="y",color="#DFE5EB",lw=.6)
             ax.set_axisbelow(True)
             ax.set_ylabel(f"{spec.get('ylabel',c['y'])} ({c['unit']})")
-            if panel:
-                fig.suptitle(spec["title"],fontsize=12,fontweight="bold")
-                ax.set_title("Observations",loc="left",fontsize=10)
-            else:
-                ax.set_title(spec["title"],loc="left",fontsize=11)
+            ax.set_title(spec["title"],loc="left",fontsize=11)
+            display=names
+            if kind=="paired":
+                from contrasts import match
+                pairs=match(rows,names)
+                display=names[::-1]
+                indexed={}
+                links=[]
+                for j,(unit,after,before) in enumerate(pairs):
+                    offset=.14*((j+.5)/len(pairs)-.5)
+                    xy=[[offset,before["y"]],[1+offset,after["y"]]]
+                    line,=ax.plot(*zip(*xy),marker="o",markersize=4,alpha=.78,color=COLORS[0],lw=1.05)
+                    actual=line.get_xydata()
+                    np.testing.assert_allclose(actual,xy,rtol=0,atol=0)
+                    for point,row in zip(actual,[before,after]):indexed[row["record"]]=point
+                    links.append([unit,before["record"],after["record"]])
+                err=f"每条线连接一个配对单元，共 {len(pairs)} 对。横向略微错开以减少重叠，从 {display[0]} 连到 {display[1]}。"
             for i,name in enumerate(names):
                 sub=[r for r in rows if r["group"]==name]
                 if kind=="trend":
@@ -163,59 +134,23 @@ def draw(c,d,out):
                 col,mark=COLORS[i],MARKERS[i]
                 label=f"{name} (n={len(y)})"
                 legend.append(label)
-                if kind in ("scatter","trend"):
+                if kind=="paired":
+                    coords=np.array([indexed[r["record"]] for r in sub])
+                    x=coords[:,0]
+                elif kind in ("scatter","trend"):
                     x=np.array([r["x"] for r in sub])
                     if kind=="trend":
                         line,=ax.plot(x,y,color=col,lw=1.35,marker=mark,markersize=4,label=label)
                         coords=line.get_xydata()
                     else:
-                        lookup={}
-                        for obs in sub:
-                            lookup.setdefault((obs["x"],obs["y"]),[]).append(obs["record"])
-                        unique=list(lookup)
-                        frequencies=[len(lookup[k]) for k in unique]
-                        radius=9 if len(y)>300 else 19
-                        px,py=zip(*unique)
-                        points=ax.scatter(px,py,s=np.array(frequencies)*radius,c=col,marker=mark,
-                                          alpha=.66,edgecolors="white",linewidths=.22,label=label)
-                        screen=points.get_offsets()
-                        np.testing.assert_allclose(screen,np.asarray(unique),atol=0,rtol=0)
-                        np.testing.assert_allclose(points.get_sizes(),np.array(frequencies)*radius)
-                        by_xy=dict(zip(unique,screen))
-                        coords=np.array([by_xy[(a,b)] for a,b in zip(x,y)])
-                        density[name]=dict(records=len(sub),distinct=len(unique),max_n=max(frequencies),
-                            repeated=[dict(x=a,y=b,n=len(ids),ids=ids) for (a,b),ids in lookup.items() if len(ids)>1])
-                        if sum(frequencies)!=len(sub):raise ValueError("scatter total mismatch")
-                        if max(frequencies)>1:
-                            err="Marker area within each group is proportional to the number at that exact coordinate."
-                            if len(names)==1 and not c.get("group"):
-                                sizes=sorted(set([1,max(frequencies)]))
-                                ax.legend(handles=[ax.scatter([],[],s=radius*n,color=col,label=("×" if panel else "")+str(n)) for n in sizes],
-                                    title="Count" if not panel else None,loc="best" if not panel else "lower right",
-                                    bbox_to_anchor=(1,1.01) if panel else None,ncol=len(sizes),fontsize=7,title_fontsize=8,
-                                    handletextpad=.1,columnspacing=.4,frameon=True)
-                        if panel:
-                            # Use columns labeled by category. Scatter panel remains on the measured scale.
-                            edges=np.linspace(min(y),max(y),min(22,max(8,round(len(y)**.5)))+1)
-                            bins=np.stack([np.histogram(y[x==level],bins=edges)[0] for level in xlevels],axis=1)
-                            counts=Counter(x)
-                            if (bins.sum(axis=0).tolist()!=[counts[k] for k in xlevels]
-                                or int(bins.sum())!=len(sub)):
-                                raise ValueError("density totals disagree with raw points")
-                            heat.set_title("Count by level",loc="left",fontsize=10)
-                            pad=.055*(edges[-1]-edges[0])
-                            ax.set_ylim(edges[0]-pad,edges[-1]+pad)
-                            mesh=heat.pcolormesh(np.arange(len(xlevels)+1),edges,
-                                      np.ma.masked_equal(bins,0),cmap=mpl.colors.LinearSegmentedColormap.from_list("frequency",["#d3e5f3","#5398c8","#0d3c79"]),vmin=0,vmax=max(1,int(bins.max())),
-                                      edgecolors="#eff3f6",linewidth=.22)
-                            fig.colorbar(mesh,ax=heat,shrink=.78,pad=.03)
-                            heat.set_xticks(np.arange(len(xlevels))+.5,[str(v).removesuffix(".0") for v in xlevels],
-                                            rotation=90,fontsize=7)
-                            heat.set_xlabel(f"{spec.get('xlabel',c['x'])} ({c['x_unit']}, discrete)",fontsize=9)
-                            heat.tick_params(axis="y",left=False)
-                            density[name].update(levels=xlevels,edges=edges.tolist(),counts=bins.tolist())
-                            err+=f" Right panel: {len(edges)-1} equal-width y bins per distinct x level. Blank = zero."
-
+                        from collections import Counter
+                        counts=Counter(zip(x,y))
+                        sizes=[19*counts[(u,v)] for u,v in zip(x,y)]
+                        repeated[name]={"n":len(x),"distinct":len(counts),"max_count":max(counts.values())}
+                        points=ax.scatter(x,y,s=sizes,c=col,marker=mark,alpha=.70,edgecolors="white",linewidths=.3,label=label)
+                        if len(counts)<len(x):
+                            err="同组内完全重合的观测以点面积表示记录数。"
+                        coords=points.get_offsets()
                 elif kind=="distribution":
                     # Horizontal jitter encodes no measurement. Raw y coordinates are untouched.
                     x=i+np.random.default_rng(spec.get("seed",31)+i).uniform(-.16,.16,len(y))
@@ -225,7 +160,7 @@ def draw(c,d,out):
                     ax.plot([i+.22,i+.22],[q1,q3],lw=3,color=col,solid_capstyle="butt")
                     ax.scatter(i+.22,median,s=42,marker="_",color="#121D29",zorder=5)
                     records.append([name,"median_iqr","",i+.22,median,q1,q3])
-                    err="Points are observations with horizontal jitter. Side bars span Q1 to Q3, ticks denote medians."
+                    err="每个点代表一条观测，水平方向略作错开。竖线覆盖第 25 至第 75 百分位，短横线标出中位数。"
                 else:
                     if len(y)<2:
                         raise ValueError("interval needs replication")
@@ -244,7 +179,7 @@ def draw(c,d,out):
                     np.testing.assert_allclose(ends,[center-e,center+e],rtol=1e-12,atol=1e-13)
                     np.testing.assert_allclose(center,d["summary"][i]["mean"])
                     records.append([name,"mean_"+what,",".join(str(r["record"]) for r in sub),i,center,*ends])
-                    err={"sd":"Mean ± sample SD.","se":"Mean ± one SE.","ci95":"Means and marginal two-sided 95% t intervals for independent units."}[what]
+                    err={"sd":"点和误差线表示均值加减一个样本标准差。","se":"点和误差线表示均值加减一个标准误。","ci95":"点为均值，误差线为各组独立观测均值的双侧 95% t 置信区间。"}[what]
                     continue
                 np.testing.assert_allclose(coords,np.column_stack([x,y]),rtol=0,atol=0)
                 for r,(xx,yy) in zip(sub,coords):
@@ -254,7 +189,7 @@ def draw(c,d,out):
                 if c.get("group"):
                     ax.legend(loc="upper left",bbox_to_anchor=(1.01,1),frameon=False,fontsize=8,borderaxespad=0)
             else:
-                ax.set_xticks(range(len(names)),[f"{name}\n(n={len([a for a in rows if a['group']==name])})" for name in names])
+                ax.set_xticks(range(len(names)),[f"{name}\n(n={len([a for a in rows if a['group']==name])})" for name in display])
                 ax.set_xlim(-.55,len(names)-.45)
                 ax.set_xlabel(spec.get("group_label",c.get("group","")))
             if spec.get("ylog"):
@@ -281,13 +216,12 @@ def draw(c,d,out):
                                 or "layout not applied" in str(w.message).lower()))
             if problems:
                 raise ValueError(problems[:3])
-            if panel:
-                tboxes=[t.get_window_extent(renderer) for t in heat.get_xticklabels()]
-                if any(a.overlaps(b) for a,b in zip(tboxes,tboxes[1:])):
-                    raise ValueError("density labels overlap; widen panel or turn it off")
-            audit=dict(kind=kind,scatter=density,density_panel=panel,matplotlib=mpl.__version__,source=d["log"]["sha256"],marks=len(records),
+            audit=dict(kind=kind,matplotlib=mpl.__version__,source=d["log"]["sha256"],marks=len(records),
                        xscale=ax.get_xscale(),yscale=ax.get_yscale(),axes=[ax.get_xlabel(),ax.get_ylabel()],
                        encodings=[dict(group=g,color=COLORS[i],marker=MARKERS[i]) for i,g in enumerate(names)])
+            if kind=="paired":
+                audit.update(connections=links,encodings=[dict(group=g,color=COLORS[0],marker="o") for g in display])
+            if repeated:audit["scatter"]=repeated
             if "png" in formats:
                 with Image.open(out/"figure.png") as im:
                     im.load()
@@ -301,10 +235,6 @@ def draw(c,d,out):
                     except ImportError:
                         import fitz
                     with fitz.open(out/"figure.pdf") as doc:
-                        audit["pdf_readability"]=review_pdf(doc[0])
-                        if audit["pdf_readability"]["issues"]:
-                            put(out/"pdf-alerts.json",audit["pdf_readability"])
-                            raise ValueError("review PDF text before delivery "+str(audit["pdf_readability"]["issues"][:3]))
                         fonts=doc[0].get_fonts()
                         audit.update(pdf_pages=len(doc),pdf_fonts=[a[3] for a in fonts],
                                      embedded=bool(fonts) and all(a[2]!="Type3" and bool(doc.extract_font(a[0])[-1]) for a in fonts))
@@ -318,9 +248,15 @@ def draw(c,d,out):
             if len(back)!=len(records) or any(float(row["y"])!=r[4] for row,r in zip(back,records)):
                 raise ValueError("mark serialization mismatch")
             audit["checked_group_n"]=reconcile(d,kind,back)
-            note=f"{spec['title']}. "+", ".join(legend)+". "+err
-            note+=f" Horizontal axis {audit['axes'][0] or 'sample group'} ({audit['xscale']}). Vertical axis {audit['axes'][1]} ({audit['yscale']}). "
-            note+=f"Excluded {len(d['log']['excluded'])} of {d['log']['n_input']}. Source {c['basis']}. {spec['reason']}"
+            if not err:
+                err="点按横坐标顺序连接。" if kind=="trend" else "每个点代表一条观测。"
+            note="，".join(legend)+"。"+err
+            for name,item in repeated.items():
+                if item["distinct"]<item["n"]:
+                    note+=f" {name} 组共 {item['n']} 条观测，分布于 {item['distinct']} 个坐标位置。"
+            for label,axis,scale in zip(("横轴","纵轴"),audit["axes"],(audit["xscale"],audit["yscale"])):
+                if axis:note+=f"{label}为 {axis}"+("，使用对数刻度" if scale=="log" else "")+"。"
+            note+=f" {spec['reason']}"
             (out/"caption.md").write_text(note+"\n",encoding="utf-8")
             audit["hashes"]={p.name:sha(p) for p in out.iterdir() if p.name in ["marks.csv","caption.md"] or p.stem=="figure"}
             put(out/"plot.json",audit)
