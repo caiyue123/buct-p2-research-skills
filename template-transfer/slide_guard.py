@@ -68,7 +68,7 @@ def protected(slide,width,height):
             dims=[obj.left,obj.top,obj.width,obj.height]
             if None in dims or min(dims[2:])<=0 or obj.width*obj.height>.35*width*height:continue
             if obj.has_text_frame and obj.text.strip() or obj._element.tag.endswith(("}pic","}grpSp","}graphicFrame")):
-                out.append(dict(name=obj.name,origin=name,box=[round(v/914400,5) for v in dims]))
+                out.append(dict(name=obj.name,origin=name,text=obj.text.strip() if obj.has_text_frame else "",box=[round(v/914400,5) for v in dims]))
     return out
 
 def fit_region(rect,zones):

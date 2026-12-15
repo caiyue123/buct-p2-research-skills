@@ -1,7 +1,8 @@
 """Export and inspect a real presentation. Work on a dedicated, newly created run folder."""
-from deck import extract,inventory,load,save,sha,ensure,norm
+from deck import inventory,load,save,sha,ensure,norm
 from pathlib import Path
 import argparse
+import render_check
 import tempfile
 import subprocess
 import shutil
@@ -10,13 +11,16 @@ import shutil
 def render(folder):
     office=shutil.which("soffice") or shutil.which("libreoffice")
     ensure(office,"no headless office engine, export with available genuine Office renderer")
+    before=sha(folder/"presentation.pptx")
     with tempfile.TemporaryDirectory() as tmp:
         work=Path(tmp)
         subprocess.run([office,"-env:UserInstallation="+(work/"profile").as_uri(),"--headless","--convert-to","pdf",
                         "--outdir",str(work),str((folder/"presentation.pptx").resolve())],check=True,timeout=120)
         pdf=work/"presentation.pdf"
         ensure(pdf.exists() and pdf.stat().st_size>800,"missing export")
+        ensure(before==sha(folder/"presentation.pptx"),"presentation changed during export")
         shutil.copyfile(pdf,folder/pdf.name)
+        save(folder/"render.json",dict(renderer=Path(office).name,pptx_sha256=before,pdf_sha256=sha(pdf)))
 
 
 def inspect(plan,folder,base=None):
@@ -39,10 +43,26 @@ def inspect(plan,folder,base=None):
     verify=slide_guard.package(source)
     saved=load(folder/"package-check.json")
     ensure(all(saved.get(k)==v for k,v in verify.items()),"package report is stale")
-    pages=extract(pdf)
-    slides=inventory(source)["pages"]
-    ensure(len(slides)==len(pages)==plan["count"],"PDF page count mismatch")
-    problems=list(audit["exceptions"])
+    deck=inventory(source)
+    slides=deck["pages"]
+    pages,checks,issues=render_check.check(pdf,deck,audit,plan)
+    problems=list(audit["exceptions"])+issues
+    stamp=folder/"render.json"
+    binding="not recorded"
+    if stamp.exists():
+        pair=load(stamp)
+        binding="verified" if pair["pptx_sha256"]==sha(source) and pair["pdf_sha256"]==sha(pdf) else "mismatch"
+        if binding!="verified":
+            problems.append(["PDF export receipt does not match file pair"])
+    if audit["mode"]=="transfer" and base is not None:
+        import fit
+        review=fit.check(base/plan["start"],folder)
+        save(folder/"fit.json",review)
+        for row in review:
+            for issue in row["review"]:
+                if [row["page"],*issue] not in problems:
+                    problems.append([row["page"],*issue])
+    save(folder/"render-check.json",dict(binding=binding,pages=checks,alerts=issues))
     mapping=[]
     for i,(text,slide,p) in enumerate(zip(pages,slides,plan["pages"]),1):
         labels=[s["text"] for s in slide["shapes"] if s.get("text","").strip()]
@@ -62,7 +82,7 @@ def inspect(plan,folder,base=None):
                             visible_anchors=expected,rendered_characters=len(text)))
     draft=dict(case_id=plan["case_id"],status="partial",editable_source=source.name,export_artifact=pdf.name,
                content_map=mapping,compliance_checks=dict(pages=len(pages),pptx_sha256=sha(source),pdf_sha256=sha(pdf),
-               duration_seconds=sum(p["seconds"] for p in plan["pages"]),manual_visual_review="pending"),
+               export_binding=binding,duration_seconds=sum(p["seconds"] for p in plan["pages"]),manual_visual_review="pending"),
                exceptions=problems)
     save(folder/"result-draft.json",draft)
     return draft

@@ -186,6 +186,14 @@ def check(case_file,root):
             else:
                 notes.append("inspect field constraints "+loc)
     fields(result,case["output_contract"],"")
+    checks=result.get("compliance_checks")
+    if isinstance(checks,dict):
+        for key,artifact_key in (("pptx_sha256","editable_source"),("pdf_sha256","export_artifact")):
+            rel=result.get(artifact_key)
+            if key in checks and isinstance(rel,str) and fingerprints.get(Path(rel).as_posix())!=checks[key]:
+                errors.append("artifact digest mismatch "+artifact_key)
+        if checks.get("export_binding")=="mismatch":
+            errors.append("stale export binding")
     if errors:
         raise ValueError(" | ".join(errors))
     return {"case_id":case["case_id"],"basic_checks":True,"manual_review":notes,"sha256":fingerprints}

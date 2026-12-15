@@ -8,7 +8,7 @@ import io
 import json
 from zipfile import ZipFile
 from collections import Counter
-from copy import deepcopy
+import native
 from pptx import Presentation
 from pptx.util import Inches,Pt
 from pptx.enum.shapes import MSO_SHAPE_TYPE as ST
@@ -72,6 +72,7 @@ def info(s):
         v["grid_size"]=[sum(c.width for c in s.table.columns)/914400,sum(r.height for r in s.table.rows)/914400]
     if s.has_chart:
         chart=s.chart
+        v["show_values"]=any(n.get("val","1") in ("1","true") for n in chart._element.iter(qn("c:showVal")))
         try:
             if chart.value_axis.has_title:
                 v["axis_label"]=chart.value_axis.axis_title.text_frame.text
@@ -80,9 +81,18 @@ def info(s):
         v["chart"]={"type":str(chart.chart_type),"series":[[t.name,list(t.values)] for t in chart.series]}
         if chart.plots and hasattr(chart.plots[0],"categories"):
             v["chart"]["categories"]=[str(x.label) for x in chart.plots[0].categories]
-    if s.shape_type==ST.PICTURE:
+    if s._element.tag==qn("p:pic"):
         v["crop"]=[s.crop_left,s.crop_top,s.crop_right,s.crop_bottom]
         v["image"]=hashlib.sha256(s.image.blob).hexdigest()
+    if s.rotation:
+        v["rotation"]=s.rotation
+    if s.shape_type==ST.AUTO_SHAPE:
+        g=s._element.find(".//{*}prstGeom")
+        if g is not None:v["geometry"]=g.get("prst")
+    if native.signature(s._element):
+        v["equations"]=native.signature(s._element)
+        v["math_text"]=native.math_values(s._element)
+    if native.empty(s):v["empty_placeholder"]=True
     if s.shape_type==ST.GROUP:
         v["children"]=[info(t) for t in s.shapes]
     return v
@@ -304,67 +314,106 @@ def edit(slide,op):
 
 def transplant(slide,source,mapping,base,zones=()):
     old={s.shape_id:s for s in source.shapes}
-    needed={i for i,s in old.items() if not (s.is_placeholder and s.has_text_frame and not s.text.strip())}
-    ensure(set(mapping)=={str(i) for i in needed},"every nonempty source object must have a destination")
+    ensure(len(old)==len(source.shapes),"duplicate source ID")
+    needed={str(i) for i,s in old.items() if not native.empty(s)}
+    ensure(set(mapping)==needed,"every nonempty source object must have a destination, missing "
+           +str(sorted(needed-set(mapping)))+", extra "+str(sorted(set(mapping)-needed)))
     moved=[]
     for k,dest in mapping.items():
         s=old[int(k)]
-        if s.has_chart or s.has_table:
-            x,y,w,h=region(slide,dest)
-            if dest.get("avoid_reserved"):
-                x,y,w,h=slide_guard.fit_region([x,y,w,h],zones)
-            element=deepcopy(s._element)
-            for e in element.iter():
-                for a,val in list(e.attrib.items()):
-                    if a.startswith("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"):
-                        rel=source.part.rels[val]
-                        ensure(not rel.is_external,"resolve external link before transfer")
-                        e.set(a,slide.part.relate_to(rel.target_part,rel.reltype))
-            element.find(".//"+qn("p:cNvPr")).set("id",str(slide.shapes._next_shape_id))
-            slide.shapes._spTree.insert_element_before(element,"p:extLst")
-            new=slide.shapes[-1]
-            new.left,new.top,new.width,new.height=x,y,w,h
-            if new.has_table:
-                for sequence,attr,total in [(new.table.columns,"width",w),(new.table.rows,"height",h)]:
-                    sizes=[getattr(cell,attr) for cell in sequence]
-                    ensure(sum(sizes)>0,"table has no extent")
-                    remaining=total
-                    for j,cell in enumerate(sequence):
-                        val=round(total*sizes[j]/sum(sizes)) if j+1<len(sizes) else remaining
-                        setattr(cell,attr,val)
-                        remaining-=val
-        elif s.shape_type==ST.PICTURE:
-            ensure(not any([s.crop_left,s.crop_right,s.crop_top,s.crop_bottom,s.rotation]),"inspect source image crop")
-            new=add(slide,dict(dest,kind="image",blob=s.image.blob),base)
-        elif s.has_text_frame and (s.shape_type==ST.TEXT_BOX or s.is_placeholder):
-            ensure(not any(n.tag in (qn("a:hlinkClick"),qn("a:fld")) for n in s._element.iter()),
-                   "preserve fields and links with a dedicated adapter")
-            lines=[dict(text=p.text,level=p.level) for p in s.text_frame.paragraphs]
-            new=add(slide,dict(dest,kind="text",text=lines),base)
-            for oldp,newp in zip(s.text_frame.paragraphs,new.text_frame.paragraphs):
-                newp.clear()
-                source_runs=iter(oldp.runs)
-                for child in oldp._p:
-                    if child.tag==qn("a:br"):
-                        newp.add_line_break()
-                        continue
-                    if child.tag!=qn("a:r"):
-                        continue
-                    source_run=next(source_runs)
-                    rr=newp.add_run()
-                    rr.text=source_run.text
-                    rr.font.bold=source_run.font.bold
-                    rr.font.italic=source_run.font.italic
-                    if source_run._r.rPr is not None and source_run._r.rPr.get("baseline"):
-                        rr._r.get_or_add_rPr().set("baseline",source_run._r.rPr.get("baseline"))
-        else:
-            raise ValueError(f"map unsupported object {k} with native adapter")
-        old_info,new_info=info(s),info(new)
-        for field in ("chart","image","text","table","scripts"):
-            if field in old_info:
-                ensure(old_info[field]==new_info.get(field),"content lost in transfer")
-        moved.append(dict(source_id=int(k),target_id=new.shape_id,destination=dest,actual_box=box(new)))
+        try:
+            if native.is_native(s):
+                ph=None
+                if "slot" in dest:
+                    ph=slot(slide,dest["slot"])._element.find("./*/{*}nvPr/{*}ph")
+                bounds=region(slide,dest)
+                if dest.get("avoid_reserved"):
+                    bounds=slide_guard.fit_region(bounds,zones)
+                new=native.clone(s,slide,bounds,ph)
+            elif s.has_text_frame and (s.shape_type==ST.TEXT_BOX or s.is_placeholder):
+                lines=[dict(text=p.text,level=p.level) for p in s.text_frame.paragraphs]
+                new=add(slide,dict(dest,kind="text",text=lines),base)
+                native.text_into(s,new)
+            else:
+                raise ValueError("unsupported object "+str(s.shape_type)+" requires a native adapter")
+            ensure(native.content(info(s))==native.content(info(new)),"content changed in transfer")
+        except Exception as ex:
+            raise ValueError(f"source object {k} ({s.name}): {ex}") from ex
+        moved.append(dict(source_id=int(k),target_id=new.shape_id,destination=dest,actual_box=box(new),
+                          bound_slot=new.placeholder_format.idx if new.is_placeholder else None))
     return moved
+
+
+def _fingerprint(plan,n,source,template,anchors):
+    key=[sha(source),sha(template),plan.get("case_id"),plan["pages"][:n],
+         [e for e in anchors if e["slide"]<=n]]
+    return hashlib.sha256(json.dumps(key,sort_keys=True).encode()).hexdigest()
+
+
+def migrate(plan,base,source,template,anchors,pres,original,out,resume):
+    """Commit only complete, verified page prefixes. Resume always goes into a fresh output."""
+    edits=[]
+    if resume is not None:
+        state=load(resume/"checkpoint.json")
+        n=len(state["changes"])
+        saved=resume/"partial.pptx"
+        ensure(0<n<=plan["count"] and sha(saved)==state["sha256"] and
+               state["prefix"]==_fingerprint(plan,n,source,template,anchors),"stale checkpoint")
+        pres=Presentation(str(saved))
+        ensure(len(pres.slides)==n,"incomplete checkpoint")
+        edits=state["changes"]
+    out.mkdir(parents=True,exist_ok=False)
+    def checkpoint():
+        if not edits:
+            return
+        tmp=out/"partial.tmp"
+        pres.save(str(tmp))
+        digest=slide_guard.package(tmp)["sha256"]
+        ensure(len(Presentation(str(tmp)).slides)==len(edits),"wrong checkpoint length")
+        tmp.replace(out/"partial.pptx")
+        save(out/"checkpoint.tmp",dict(status="partial",sha256=digest,changes=edits,
+             prefix=_fingerprint(plan,len(edits),source,template,anchors)))
+        (out/"checkpoint.tmp").replace(out/"checkpoint.json")
+    interval=plan.get("checkpoint_every",5)
+    ensure(type(interval) is int and interval>=1,"checkpoint_every requires a positive integer")
+    for i in range(len(edits),len(plan["pages"])):
+        page=plan["pages"][i]
+        src=original.slides[i]
+        try:
+            m,j=page.get("master",0),page["layout"]
+            ensure(all(type(x) is int and x>=0 for x in (m,j)),"invalid master or layout")
+            layout=pres.slide_masters[m].slide_layouts[j]
+            slots=[int(t["slot"]) for t in page["map"].values() if "slot" in t]
+            ensure(len(slots)==len(set(slots)),"duplicate slot")
+            ensure("notes" not in page or page["notes"]==notes(src),"preserve source notes")
+            slide=pres.slides.add_slide(layout)
+            zones=list(page.get("keep_clear",[]))+slide_guard.protected(slide,pres.slide_width,pres.slide_height)
+            if any(el.tag==native.ALT for el in src.shapes._spTree):
+                raise ValueError("review top-level AlternateContent before migration")
+            moves=transplant(slide,src,page["map"],base,zones)
+            if src._element.get("show") is not None:
+                slide._element.set("show",src._element.get("show"))
+            if src.has_notes_slide and native.signature(src.notes_slide._element):
+                raise ValueError("notes contain native math, adapt separately")
+            if notes(src):
+                slide.notes_slide.notes_text_frame.text=notes(src)
+            ensure(sorted(native.signature(src._element))==sorted(native.signature(slide._element)),
+                   "unmapped equation, check math containers")
+            ensure(notes(src)==notes(slide),"notes mismatch")
+            edits.append(dict(page=i+1,changes=moves,notes_supplied="notes" in page,
+                              notes_changed=False,keep_clear=zones))
+        except Exception as exc:
+            while len(pres.slides)>len(edits):
+                last=pres.slides._sldIdLst[-1]
+                pres.part.drop_rel(last.rId)
+                pres.slides._sldIdLst.remove(last)
+            save(out/"failure.json",dict(status="partial" if edits else "failed",failed_page=i+1,
+                 completed=len(edits),reason=str(exc),next_step="Correct the failing page, resume into a new directory."))
+            checkpoint()
+            raise ValueError(f"slide {i+1}: {exc}") from exc
+        if (i+1)%interval==0 and i+1<len(plan["pages"]):
+            checkpoint()
+    return pres,edits
 
 
 def fresh(template):
@@ -375,7 +424,7 @@ def fresh(template):
     return pres
 
 
-def make(plan_file,out):
+def make(plan_file,out,resume=None):
     base=plan_file.parent
     plan=load(plan_file)
     mode=plan["mode"]
@@ -388,35 +437,30 @@ def make(plan_file,out):
         ensure(len(original.slides)==plan["count"],"starting deck count mismatch")
     pres=original if mode=="edit" else fresh(template)
     initial=inventory(source) if source else {}
+    ensure(resume is None or mode=="transfer","resume requires transfer")
     edits=[]
-    for i,p in enumerate(plan["pages"]):
+    if mode=="transfer":
+        pres,edits=migrate(plan,base,source,template,anchors,pres,original,out,resume)
+    for i,p in enumerate(plan["pages"] if mode!="transfer" else []):
         zones=list(p.get("keep_clear",[]))
         if mode=="edit":
             slide=pres.slides[i]
             changes=[edit(slide,op) for op in p.get("edits",[])]
         else:
             layout=pres.slide_masters[p.get("master",0)].slide_layouts[p["layout"]]
-            requested=p["map"].values() if mode=="transfer" else p["items"]
+            requested=p["items"]
             slots=[int(t["slot"]) for t in requested if "slot" in t]
             ensure(len(slots)==len(set(slots)),"duplicate slot on page "+str(i+1))
             slide=pres.slides.add_slide(layout)
-            if mode=="transfer":
-                zones+=slide_guard.protected(slide,pres.slide_width,pres.slide_height)
-                changes=transplant(slide,original.slides[i],p["map"],base,zones)
-                if original.slides[i]._element.get("show") is not None:
-                    slide._element.set("show",original.slides[i]._element.get("show"))
-                if notes(original.slides[i]):
-                    slide.notes_slide.notes_text_frame.text=notes(original.slides[i])
-            else:
-                changes=[info(add(slide,item,base)) for item in p["items"]]
+            changes=[info(add(slide,item,base)) for item in p["items"]]
         if "notes" in p:
-            ensure(mode!="transfer" or p["notes"]==notes(original.slides[i]),"preserve source notes")
             slide.notes_slide.notes_text_frame.text=p["notes"]
         if mode=="build":
             ensure(notes(slide).strip(),"supply usable speaker notes")
-        edits.append(dict(page=i+1,changes=changes,notes_changed=("notes" in p),
+        edits.append(dict(page=i+1,changes=changes,notes_supplied=("notes" in p),
+                          notes_changed=(notes(slide)!=(initial["pages"][i]["notes"] if mode=="edit" else "")),
                           keep_clear=zones))
-    out.mkdir(parents=True,exist_ok=False)
+    if mode!="transfer":out.mkdir(parents=True,exist_ok=False)
     file=out/"presentation.pptx"
     pres.save(str(file))
     with ZipFile(file) as z:
@@ -468,6 +512,9 @@ def make(plan_file,out):
             ensure(slide["hidden"]==initial["pages"][i]["hidden"],"hidden slide status lost")
             positions={v["id"]:v.get("box") for v in slide["shapes"]}
             for move in edits[i]["changes"]:
+                old=next(s for s in initial["pages"][i]["shapes"] if s["id"]==move["source_id"])
+                new=next(s for s in slide["shapes"] if s["id"]==move["target_id"])
+                ensure(native.content(old)==native.content(new),f"saved slide {i+1} lost object content")
                 b=positions[move["target_id"]]
                 if not b:continue
                 for zone in edits[i]["keep_clear"]:
@@ -510,8 +557,9 @@ if __name__=="__main__":
     parser.add_argument("mode",choices=["inspect","extract","make"])
     parser.add_argument("source",type=Path)
     parser.add_argument("out",type=Path)
+    parser.add_argument("--resume",type=Path,help="previous transfer folder with a validated partial.pptx")
     args=parser.parse_args()
     if args.mode=="make":
-        print(make(args.source,args.out))
+        print(make(args.source,args.out,args.resume))
     else:
         save(args.out,inventory(args.source) if args.mode=="inspect" else extract(args.source))

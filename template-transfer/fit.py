@@ -2,6 +2,7 @@
 import argparse
 from pathlib import Path
 from itertools import combinations
+import native
 from deck import inventory,load,save,ensure,sha
 
 
@@ -18,16 +19,20 @@ def check(start,folder):
         after={s["id"]:s for s in page["shapes"]}
         targets=[]
         issues=[]
-        needed={k for k,s in before.items() if not ("slot" in s and "text" in s and not s["text"].strip())}
+        needed={k for k,s in before.items() if not s.get("empty_placeholder")}
         seen=[m["source_id"] for m in record["changes"]]
         ensure(len(seen)==len(set(seen)) and set(seen)==needed,"incomplete or duplicate source mapping")
         ensure(page["layout"]==audit["slides"][i-1]["layout"],"layout differs from tracked transfer")
         for m in record["changes"]:
             a,b=before[m["source_id"]],after[m["target_id"]]
             targets.append(b["id"])
-            for key in ("text","chart","table","image","scripts"):
-                if a.get(key)!=b.get(key):
+            left_fields,right_fields=native.content(a),native.content(b)
+            for key in sorted(set(left_fields)|set(right_fields)):
+                if left_fields.get(key)!=right_fields.get(key):
                     issues.append([b["id"],key+" changed"])
+            if "slot" in m["destination"] and ("chart" in b or "table" in b or "image" in b or "slot" in b):
+                if b.get("slot")!=int(m["destination"]["slot"]):
+                    issues.append([b["id"],"target placeholder binding missing"])
             if not b["box"]:
                 issues.append([b["id"],"missing geometry"])
                 continue
