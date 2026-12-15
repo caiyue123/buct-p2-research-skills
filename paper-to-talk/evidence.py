@@ -1,100 +1,321 @@
-"""Conservative checks for cited facts and revised values. Never rewrite a historical record."""
-import re
+"""Check individual projections of cited facts. Untested text stays visible as such."""
 import io
-from decimal import Decimal
+import re
 from collections import defaultdict
+from decimal import Decimal
 
-NUM = r"[-+−]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[Ee][+-]?\d+)?"
-VAL = re.compile(r"(?<![A-Za-z0-9_.])("+NUM+r")(?!\d)")
-PAIR = re.compile(r"(?:^|[;；。！？\n,，]|\.\s+)\s*([^;；。！？\n:：=,，]{1,66}?)\s*(?:[:：=]|为|是|\bis\b|\bwas\b)\s*("+NUM+r")\s*(%|％|‰|°C|[A-Za-zµμ]+(?:/[A-Za-zµμ]+)?)?", re.I)
+NUM=r"[-+−]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[Ee][+-]?\d+)?"
+VAL=re.compile(r"(?<![A-Za-z0-9_.])("+NUM+r")(?!\d)")
+PAIR=re.compile(r"(?:^|[;；。！？\n,，]|\.\s+)\s*([^;；。！？\n:：=,，]{1,66}?)\s*(?:[:：=]|为|是|\bis\b|\bwas\b)\s*("+NUM+r")\s*(%|％|‰|°C|[A-Za-zµμ]+(?:/[A-Za-zµμ]+)?)?",re.I)
+ERRATA=re.compile(r"\b(corrigendum|erratum|correction to|corrected (?:value|from|to)|revised value)\b|勘误|更正为|更正声明",re.I)
 
-def dec(v):
-    return Decimal(str(v).replace(",","").replace("−","-"))
+def dec(x):
+    return Decimal(str(x).replace(",","").replace("−","-"))
+
+def clean(s):
+    return " ".join(str(s).casefold().split())
+
+def unit(u):
+    return (u or "").replace("％","%").replace("μ","µ").strip()
+
+def axis(s):
+    m=re.search(r"[（(]([^()（）]+)[）)]\s*$",s)
+    return unit(m[1]) if m else ""
 
 def pairs(text):
-    for m in PAIR.finditer(str(text)):
-        # Do not absorb an introductory sentence before the first attributed value.
-        key=" ".join(re.split(r"\.\s+",m[1])[-1].casefold().split())
-        yield key,dec(m[2]),(m[3] or "").replace("％","%").replace("μ","µ")
+    for m in PAIR.finditer(text):
+        if re.match(r"\s*(±|\+/-)",text[m.end():]):continue
+        yield clean(re.split(r"\.\s+",m[1])[-1]),dec(m[2]),unit(m[3])
 
-def fields(slide):
-    yield "notes",slide["notes"]
-    for shape in slide["shapes"]:
-        name=str(shape["id"])
-        if "text" in shape:
-            yield name,shape["text"]
-        for i,row in enumerate(shape.get("table",[])):
-            for j,cell in enumerate(row):
-                yield f"{name}[{i},{j}]",cell
-
-def citations(page,slide):
-    """Compare short attributed statements against exact, previously located source excerpts."""
-    expectations=defaultdict(set)
-    for a in page["sources"]:
-        for key,value,unit in pairs(a["quote"]):
-            expectations[key].add((value,unit))
-    tested=[]
-    for obj,text in [("claim",page["claim"]),*fields(slide)]:
-        for k,v,u in pairs(text):
-            targets=expectations.get(k,set())
-            match=(len(targets)==1 and (v,u) in targets)
-            tested.append(dict(object=obj,label=k,value=str(v),unit=u,
-                expected=sorted((str(n),s) for n,s in targets),
-                status="match" if match else ("conflict" if targets and (v,u) not in targets else "review")))
-    for shape in slide["shapes"]:
-        chart=shape.get("chart",{})
-        for label,values in chart.get("series",[]):
-            for group,v in zip(chart.get("categories",[]),values):
-                if v is None:
+def source_data(page):
+    """Explicit row label + ordinal means only literal numeric fields AFTER the row label."""
+    facts=defaultdict(set)
+    scoped=defaultdict(set)
+    locations=[]
+    problems=[]
+    title=clean(page["claim"])
+    for i,a in enumerate(page["sources"]):
+        quote=a["quote"]
+        if "row" in a:
+            row=a["row"]
+            txt=re.sub(r"\s+"," ",quote).strip()
+            if not txt.startswith(row) or not row.strip() or not a.get("columns"):
+                problems.append(("row_locator",quote))
+                continue
+            nums=list(VAL.finditer(txt[len(row):]))
+            for col in a["columns"]:
+                ix=col["index"]
+                if type(ix)!=int or not 1<=ix<=len(nums):
+                    problems.append(("row_index",str(col)))
                     continue
-                key=str(group).casefold().strip()
-                expect=expectations.get(key,set())
-                if expect:
-                    axis=shape.get("axis_label","").replace("μ","µ")
-                    unit=re.search(r"[（(]([^()（）]+)[）)]\s*$",axis)
-                    available=[u for x,u in expect if x==dec(v)]
-                    state="conflict" if not available else "check units"
-                    if available and unit and all(available):
-                        state=("match" if len(expect)==1 else "review") if unit[1].strip() in available else "conflict"
-                    tested.append(dict(object=shape["id"],label=group,series=label,value=str(v),
-                        expected=sorted((str(x),u) for x,u in expect),
-                        axis=axis,status=state))
-    return tested
+                k=clean(a.get("label",row))
+                met=clean(col["metric"])
+                val=dec(nums[ix-1][1])
+                u=unit(col.get("unit"))
+                facts[k,met].add((val,u))
+                locations.append(dict(source=i,row=row,label=k,metric=met,column=ix,value=str(val),unit=u,
+                                      basis="literal number, column and unit assigned by author"))
+            continue
+        # A short, isolated section heading can qualify multiple following observations.
+        heading=""
+        for line in quote.splitlines():
+            ps=list(pairs(line))
+            if not ps and re.fullmatch(r"[\w -]{2,35}[.:：。]?",line.strip()):
+                heading=clean(line).strip(".:：。")
+            for k,v,u in ps:
+                facts[k,""].add((v,u))
+                if heading:
+                    scoped[heading,k].add((v,u))
+                locations.append(dict(source=i,row=k,label=k,metric="",value=str(v),unit=u,condition=heading))
+    chosen=clean(page.get("scope",""))
+    opts={h for h,k in scoped if h and re.search(r"(?<!\w)"+re.escape(h)+r"(?!\w)",title)}
+    if not chosen and len(opts)==1:
+        chosen=opts.pop()
+    if chosen:
+        if scoped and chosen not in {h for h,k in scoped}:
+            problems.append(("scope_unknown",chosen))
+        for (h,k),vs in scoped.items():
+            if h==chosen:
+                facts[k,""]=vs
+        if opts and chosen not in opts:
+            problems.append(("scope_mismatch",chosen))
+    return facts,locations,problems,chosen
 
-def stale(initial,slides):
-    """Search the whole deck for exact old values. Return candidates with context for review."""
-    changes=set()
-    for old,new in zip(initial,slides):
-        before={s["id"]:s for s in old["shapes"]}
-        for sp in new["shapes"]:
-            origin=before.get(sp["id"],{})
-            def points(shape):
-                c=shape.get("chart",{})
-                return {(name,group):v for name,values in c.get("series",[])
-                                       for group,v in zip(c.get("categories",[]),values)}
-            left,right=points(origin),points(sp)
-            for key in set(left)&set(right):
-                x,y=left[key],right[key]
-                if x is not None and y is not None and dec(x)!=dec(y):
-                    changes.add((dec(x),dec(y),str(key[1]),old["page"],str(key[0])))
-        previous=dict(fields(old))
-        for key,text in fields(new):
-            a=VAL.findall(previous.get(key,""))
-            b=VAL.findall(text)
-            if len(a)==len(b):
-                for x,y in zip(a,b):
-                    if dec(x)!=dec(y):
-                        changes.add((dec(x),dec(y),"",old["page"],key))
-    findings=[]
-    for slide in slides:
-        for key,text in fields(slide):
-            for m in VAL.finditer(text):
-                for old,new,group,source,field in sorted(changes):
-                    if dec(m[1])!=old:
+def inspect_page(page,slide,base=None,cache=None,docs=None):
+    facts,rows,problems,scope=source_data(page)
+    out=[]
+    def log(obj,code,status,**details):
+        out.append(dict(object=str(obj),test=code,status=status,**details))
+    for code,detail in problems:
+        log("sources",code,"review",excerpt=detail)
+    def expected(label,metric):
+        k=clean(label)
+        candidates=[m for a,m in facts if a==k]
+        if (k,clean(metric)) in facts:
+            return facts[k,clean(metric)]
+        if "" in candidates:
+            return facts[k,""]
+        if not metric and len(candidates)==1:
+            return facts[k,candidates[0]]
+        return set()
+    def compare(obj,label,v,u,metric="",kind="pair"):
+        target=expected(label,metric)
+        if (kind in ("table","chart") and (clean(label),"") in facts and
+                metric and page.get("comparison_metric") and clean(metric)!=clean(page["comparison_metric"])):
+            log(obj,"metric_mismatch","review",label=label,observed=metric,expected=page["comparison_metric"])
+            return
+        u=unit(u)
+        possible={x for x,uv in target if not uv or not u or u==uv}
+        state="review"
+        if target and v not in possible:
+            state="conflict"
+        elif len(target)==1 and (v,u) in target:
+            state="match"
+        log(obj,kind,state,label=label,value=str(v),unit=u,metric=metric,expected=sorted((str(x),uv) for x,uv in target))
+
+    text_fields=[("claim",page["claim"]),("notes",slide["notes"])]
+    title_ids=[]
+    for sh in slide["shapes"]:
+        obj=sh["id"]
+        if sh.get("text"):
+            text_fields.append((obj,sh["text"]))
+            if sh.get("slot")==0 or sh["text"]==page["claim"]:
+                title_ids.append(obj)
+        chart=sh.get("chart",{})
+        for metric,vs in chart.get("series",[]):
+            for label,val in zip(chart.get("categories",[]),vs):
+                if val is not None:
+                    compare(obj,label,dec(val),axis(sh.get("axis_label","")),metric,"chart")
+        table=sh.get("table")
+        if table:
+            for i,row in enumerate(table[1:],1):
+                for j,s in enumerate(row[1:],1):
+                    header=table[0][j]
+                    name=f"{obj}[{i},{j}]"
+                    m=re.fullmatch(r"\s*("+NUM+r")\s*([a-zA-Z%％µμ/°‰]*)\s*",s)
+                    if m:
+                        met=re.split(r"[（(]",header)[0].strip()
+                        compare(name,row[0],dec(m[1]),m[2] or axis(header),met,"table")
+                        if m[2] and axis(header) and unit(m[2])!=axis(header):
+                            log(name,"header_unit","conflict",cell=m[2],header=header)
+                    elif re.search(r"\d",s):
+                        log(name,"complex_cell","review",excerpt=s)
+    metric=page.get("comparison_metric","")
+    labels=page.get("order") or list(dict.fromkeys(k for k,m in facts if (not metric or not m or m==clean(metric))))
+    groups=[clean(k) for k in labels]
+    if len(groups)>2 and not page.get("order"):
+        before=[k for k in groups if k.endswith("前") and k[:-1]+"后" in groups]
+        if len(before)==1:
+            groups=[before[0],before[0][:-1]+"后"]
+    targets=[expected(k,metric) for k in groups]
+    two=len(groups)==2 and all(len(t)==1 for t in targets)
+    if two:
+        (v1,u1),(v2,u2)=[next(iter(t)) for t in targets]
+        two=u1==u2
+    source_text="\n".join(a["quote"] for a in page["sources"])
+    counts=re.findall(r"([\w-]{1,24}?)(?:抽取|抽查|纳入|共计|共)\s*(\d+)\s*(件|人|例|项|个|台|份|组)",source_text)
+    for obj,text in text_fields:
+        begin=len(out)
+        for k,v,u in pairs(text):
+            if re.search(r"\d\s*[×x]\s*\d",text) and not expected(k,metric):
+                continue
+            if "分别" in k:
+                continue
+            compare(obj,k,v,u,metric)
+        for prefix,total,measure in counts:
+            pat=re.escape(prefix)+r"(?:的|共|共计|抽取|抽查|纳入|\s)*(\d+)\s*"+measure
+            for val in re.findall(pat,text):
+                log(obj,"denominator","match" if val==total else "conflict",label=prefix,value=val,expected=total)
+        if re.search(r"significantly|all (?:conditions|datasets|devices|populations)|always (?:better|faster)|显著(?:优于|高于|低于|提升|改善)|任何条件|证明了因果|(?:必定|一定|必然)(?:最|更|优于)|(?:所有|任何|每一?种)(?:未测试|未见|其他)?(?:设备|样本|病例|平台|人群|场景|数据集|任务)",text,re.I):
+            log(obj,"inference_limit","review",excerpt=text[:120],reason="check population, design and uncertainty in full paper")
+        def dimensions(s):
+            return [tuple(map(int,re.split(r"\s*[×xX]\s*",x))) for x in re.findall(r"\d{2,}(?:\s*[×xX]\s*\d{2,})+",s)]
+        displayed=dimensions(text)
+        if displayed:
+            original=set(dimensions(source_text))
+            if original and set(displayed)-original:
+                log(obj,"dimensions_not_cited","review",shown=displayed,source=sorted(original))
+            elif len(original)>1 and len(displayed)>1 and len(set(displayed))==1:
+                log(obj,"repeated_condition","review",shown=displayed,source=sorted(original),
+                    reason="Check which input dimension belongs to each group. Equal values can also be intentional.")
+            else:
+                log(obj,"dimensions","unverified",excerpt=text[:90])
+        if two:
+            a,b=map(re.escape,groups)
+            line=clean(text)
+            for k1,k2 in ((a,b),(b,a)):
+                seq=re.search(k1+r"\s*(?:和|与|、|及)\s*"+k2+r"\s*分别[^\d]{0,8}?("+NUM+r")\s*([a-z%％µμ/]*)\s*(?:和|与|、|及)\s*("+NUM+r")\s*([a-z%％µμ/]*)",text,re.I)
+                if seq:
+                    x,y=groups if k1==a else groups[::-1]
+                    compare(obj,x,dec(seq[1]),seq[2] or seq[4],metric,"respectively")
+                    compare(obj,y,dec(seq[3]),seq[4],metric,"respectively")
+            # Only explicit two-group comparisons. Never infer clinical superiority from a number.
+            for i,(g,other) in enumerate(((a,b),(b,a))):
+                name=(r"(?<![a-z0-9_])"+g+r"(?![a-z0-9_])") if g.isascii() else g
+                subject=name
+                if "厚度" in metric or "厚度" in source_text:
+                    for mm in re.finditer(name+r"(?:的?样品)?(?:比"+other+r"(?:的?样品)?|更)(?:更)?(厚|薄)(?=[。？！、，；\s]|$)",line):
+                        left,right=(v1,v2) if i==0 else (v2,v1)
+                        ok=(left>right if mm[1]=="厚" else left<right)
+                        state="review" if re.search("不|非|未",line[max(0,mm.start()-2):mm.start()]) else ("match" if ok else "conflict")
+                        log(obj,"direction",state,excerpt=mm[0],label=groups[i],left=str(left),right=str(right),metric=metric)
+                if page.get("order") or ("one" in line or "panel" in line):
+                    subject=r"(?:"+subject+"|"+("first" if i==0 else "second")+r" (?:panel|group|sample|arm))"
+                qualifier=r"(?:的?\s*"+re.escape(clean(metric))+r"\s*)?" if metric else ""
+                for m in re.finditer(subject+r"\s*"+qualifier+r"(?:(?:carried|has|was|is|showed|had) (?:the )?|(?:比\s*"+other+r"\s*))?(higher|lower|larger|smaller|高于|低于|更高|更低|更大|更小|最大|最小|更快|更慢)",line):
+                    if re.search(r"(?:未|并非|不|not)\s*$",line[:m.start()]):
+                        log(obj,"negation","review",excerpt=m[0])
                         continue
-                    findings.append(dict(slide=slide["page"],object=key,from_slide=source,field=field,
-                                  group=group,old=str(old),new=str(new),excerpt=text[max(0,m.start()-36):m.end()+36]))
-    return findings
+                    if m[1] in ("高于","低于") and not re.match(r"\s*"+other,line[m.end():]):
+                        log(obj,"other_comparator","review",excerpt=m[0])
+                        continue
+                    if "更快" in m[1] or "更慢" in m[1]:
+                        log(obj,"direction_metric","review",excerpt=m[0])
+                        continue
+                    left,right=(v1,v2) if i==0 else (v2,v1)
+                    gt=m[1] in ("higher","larger","高于","更高","更大","最大")
+                    log(obj,"direction","match" if (left>right if gt else left<right) else "conflict",
+                        excerpt=m[0],label=groups[i],left=str(left),right=str(right),metric=metric,scope=scope)
+            if u1=="%" and (page.get("order") or (groups[0].endswith("前") and groups[1].endswith("后"))):
+                for pat,delta,code in [(r"相对(?:增长|提高|增加)(?:了)?\s*("+NUM+r")\s*[%％]",(v2-v1)*100/v1 if v1 else None,"relative_percent"),
+                                     (r"(?:提高|增长|增加)(?:了)?\s*("+NUM+r")\s*个百分点",v2-v1,"percentage_points")]:
+                    for raw in re.findall(pat,text):
+                        tol=Decimal("0.5")*Decimal(10)**dec(raw).as_tuple().exponent
+                        ok="review" if delta is None else ("match" if abs(dec(raw)-delta)<=tol else "conflict")
+                        log(obj,code,ok,value=raw,expected=str(delta))
+        if len(out)==begin:
+            log(obj,"unparsed","unverified",excerpt=text[:120])
+    for c in page.get("calculations",[]):
+        label=c["metric"]
+        origin=expected(c["from"],label)
+        dest=expected(c["to"],label)
+        if len(origin)!=1 or len(dest)!=1:
+            log("calculation","ambiguous_inputs","review",request=c)
+            continue
+        x,u=next(iter(origin))
+        y,v=next(iter(dest))
+        basis=dict(metric=label,source_order=[c["from"],c["to"]],source_values=[str(x),str(y)],unit=u)
+        if u!=v or not u:
+            log("calculation","unit_mismatch","review",**basis)
+            continue
+        op=c.get("op","difference")
+        suffix="个百分点" if u=="%" else u
+        if op=="arrow":
+            tail=r"\s*%?" if u=="%" else ""
+            pat="("+NUM+")"+tail+r"\s*→\s*("+NUM+r")\s*"+re.escape(u)
+        elif op in ("difference","decrease"):
+            if not c.get("prefix"):
+                log("calculation","missing_prefix","review",**basis)
+                continue
+            pat=re.escape(c["prefix"])+r"\s*("+NUM+r")\s*"+re.escape(suffix)
+        else:
+            log("calculation","unsupported_operation","review",**basis)
+            continue
+        hits=0
+        for obj,text in text_fields:
+            for m in re.finditer(pat,text):
+                hits+=1
+                if op=="arrow":
+                    ok=(dec(m[1]),dec(m[2]))==(x,y)
+                else:
+                    delta=x-y if op=="decrease" else y-x
+                    ok=abs(dec(m[1])-delta)<Decimal("0.5")*Decimal(10)**dec(m[1]).as_tuple().exponent
+                log(obj,"calculation","match" if ok else "conflict",expression=m[0],operation=op,**basis)
+        if not hits:
+            log("calculation","expected_expression_absent","review",request=c)
+    from quantities import measurements,relative
+    from claims import verify_claims
+    from originals import check_pictures
+    from science import dispersion,table_context
+    table_context(page,slide,base,docs,log)
+    dispersion(page,base,docs,log)
+    measurements(page,slide,text_fields,log)
+    calculated=relative(page,slide,rows,log)
+    verify_claims(page,slide,text_fields,facts,calculated,log)
+    from bindings import check_bindings
+    check_bindings(page,slide,text_fields,facts,log)
+    check_pictures(page,slide,base,cache if cache is not None else {},log)
+    # Replace an indeterminate simple-cell comparison only with its specific derived test.
+    derived={t["object"] for t in out if t["test"]=="asymmetric_bound" or
+             (t["test"]=="recomputed_error" and t["status"]!="review")}
+    out=[t for t in out if not (t["object"] in derived and t["test"]=="table" and t["status"]=="review")]
+    return dict(scope=scope,source_rows=rows,tests=out,title_objects=title_ids,
+                note="Only listed tests were performed. Read the rest including surrounding qualifiers manually.")
+
+def citations(page,slide,base=None,cache=None,docs=None):
+    return inspect_page(page,slide,base,cache,docs)["tests"]
+
+
+def errata(page,docs,base):
+    alerts=[]
+    for a in page["sources"]:
+        cited=dict((k,(v,u)) for k,v,u in pairs(a["quote"]))
+        doc=docs[base/a["file"]]
+        for n,txt in enumerate(doc,1):
+            if n==a["page"] or not ERRATA.search(txt):
+                continue
+            m=ERRATA.search(txt)
+            window=txt[max(m.start()-80,0):m.end()+230]
+            for k,v,u in pairs(window):
+                if k in cited and cited[k][0]!=v and cited[k][1]==u:
+                    alerts.append(dict(file=a["file"],from_page=a["page"],other_page=n,label=k,
+                        cited=str(cited[k][0]),alternative=str(v),unit=u,excerpt=window))
+            if (cited or a.get("row")) and not any(x["file"]==a["file"] and x["other_page"]==n for x in alerts):
+                alerts.append(dict(file=a["file"],other_page=n,excerpt=window,scope="inspect applicability"))
+    return alerts
+
+def figure_review(item,sources):
+    from originals import ids,caption_ids
+    def normalized(values):
+        return {v.replace("(","").replace(")","") for v in values}
+    quotes=[a["quote"] for a in sources if (a["file"],a["page"])==(item["file"],item["page"])]
+    matched=[t for t in quotes if normalized(ids(item["figure_id"])) & normalized(caption_ids(t))]
+    issues=[]
+    if not matched:
+        issues.append("figure_id not anchored in cited caption")
+    if clean(item["condition"]) not in clean(" ".join(matched)):
+        issues.append("check condition against cited caption, use literal excerpt if possible")
+    return issues
 
 def workbook_review(presentation):
     """Check a simple category chart against the embedded native workbook, not just the cache."""

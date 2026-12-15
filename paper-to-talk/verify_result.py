@@ -186,6 +186,12 @@ def check(case_file,root):
             else:
                 notes.append("inspect field constraints "+loc)
     fields(result,case["output_contract"],"")
+    for field,filename in (("pptx_sha256","editable_source"),("pdf_sha256","export_artifact")):
+        digest=(result.get("compliance_checks") or {}).get(field) if isinstance(result.get("compliance_checks"),dict) else None
+        if digest and isinstance(result.get(filename),str):
+            item=(root/result[filename]).resolve()
+            if not item.is_relative_to(root.resolve()) or not item.is_file() or hashlib.sha256(item.read_bytes()).hexdigest()!=digest:
+                errors.append("changed after export: "+filename)
     if errors:
         raise ValueError(" | ".join(errors))
     return {"case_id":case["case_id"],"basic_checks":True,"manual_review":notes,"sha256":fingerprints}
