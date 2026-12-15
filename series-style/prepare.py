@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import series
+from plain import index,infer
 from source_rules import Sources,local,source_role,box,surface_hints
 
 
@@ -29,9 +30,14 @@ def draft(src,work,paths):
     if len(chosen)<2 or len({p.stem.casefold() for p in chosen})!=len(chosen):
         raise ValueError("select at least two diagrams with distinct names")
     data={p:series.tree(p) for p in chosen}
-    series.save(work/"inventory.json",{p.name:profile(root) for p,(root,idx) in data.items()})
     files={p.stem:p for p in [src/"style.json",src/"assets_map.json",src/"terms.csv"] if p.is_file()}
     rules=Sources(files)
+    auto={}
+    for p,(root,idx) in data.items():
+        need=rules.flat or any(not n.get("id") and (local(n.tag)=="text" or n.get("marker-end")
+            or n.get("marker-start") or n.get("data-stage") or n.get("data-node") or source_role(n,rules.styles)) for n in root.iter())
+        auto[p]=index(root,idx) if need else []
+    series.save(work/"inventory.json",{p.name:profile(root) for p,(root,idx) in data.items()})
     hints=surface_hints([(p.stem,idx) for p,(_,idx) in data.items()],rules.styles)
     plan=dict(basis="original SVG objects and input requirements",preview=True,
               inputs={k:rel(p) for k,p in files.items()},source_sha256=rules.hashes,
@@ -55,8 +61,16 @@ def draft(src,work,paths):
         f=dict(name=name,source=rel(p),roles={},nodes=[],edges=[],slots={},terms={},
                ink_frames={},edge_checks={},separate=[])
         plan["figures"].append(f)
-        for key,node in idx.items():
-            role=source_role(node,rules.styles)
+        grouped,suggested,warnings=infer(root,rules.styles,rules.flat)
+        if auto[p]:
+            f["index_missing"]=True
+        uncertain.extend(name+": "+m for m in warnings)
+        if rules.flat:
+            uncertain.append(name+": check flat style bindings, node count, exceptions and marker colours")
+        for node in root.iter():
+            key=node.get("id")
+            if key is None:continue
+            role=suggested.get(key) or source_role(node,rules.styles)
             hint=hints.get(name,{}).get(key)
             if hint:
                 role=hint["role"]
@@ -64,7 +78,7 @@ def draft(src,work,paths):
                                  +f" against {hint['peers']}")
             if role in rules.styles:
                 f["roles"].setdefault(role,[]).append(key)
-            if node.get("data-node") or (local(node.tag)=="g" and re.fullmatch(r"node[-_]?\d+",key)):
+            if node.get("data-node") or (local(node.tag)=="g" and re.fullmatch(r"node[-_]?\d+",key)) or (key in grouped and (rules.flat or auto[p])):
                 f["nodes"].append(key)
             if node.get("data-frame"):
                 f["ink_frames"][key]=box(node.get("data-frame"))
@@ -112,8 +126,12 @@ def draft(src,work,paths):
                     if code:
                         part.text=plan["terms"][code]["to"]
                 labels.append([k,"".join(label.itertext())])
+                if k and n.get("text-anchor")=="start" and not len(n) and re.search("[₀-₉]",label.text or ""):
+                    f.setdefault("isolate_subscripts",[]).append(k)
         if len(f["edges"])!=len(f["edge_checks"]):
             uncertain.append(f"{name}: check complex connectors visually, keep their SVG paths")
+        if f["edges"] and not rules.flat and any(idx[k].get("marker-end") for k in f["edges"]):
+            f["sync_matching_tips"]=True
         briefs[name]=dict(canvas=series.view(root),node_ids=f["nodes"],directed_lines=f["edge_checks"],
                           surface_matches=hints.get(name,{}),term_matches=rules.matches[name],
                           icons=f["slots"],text_verbatim=labels,roles=f["roles"],style=rules.styles)

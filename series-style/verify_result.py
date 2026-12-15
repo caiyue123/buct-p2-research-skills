@@ -304,6 +304,8 @@ def check(case_file,root,pairs=None,audit=None,sources=None):
     coverage={}
     if sources is not None:
         from crosscheck import check_originals
+        if not comparisons:
+            raise ValueError("source comparison needs paired diagrams")
         coverage=check_originals(sources,root,comparisons,case,notes)
     return {"case_id":case["case_id"],"basic_checks":True,"manual_review":notes,"source_coverage":coverage,
             "verified_previews":comparisons,"sha256":fingerprints,"audited_figures":audited,"reuse_modes":checked_configs}

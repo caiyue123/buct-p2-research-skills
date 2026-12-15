@@ -6,8 +6,10 @@ from series import tree,digest,view
 
 def check_originals(src,root,pairs,case,notes):
     rows=list(term_rows(src/"terms.csv")) if (src/"terms.csv").is_file() else []
-    table=read_json(src/"style.json") if (src/"style.json").is_file() else {}
-    styles=table.get("roles",table.get("styles",table))
+    from plain import index,infer
+    from source_rules import Sources,source_role
+    rules=Sources({"style":src/"style.json"} if (src/"style.json").is_file() else {})
+    styles=rules.styles
     files=[Path(p["svg"]).name for p in pairs]
     if not files or len(set(files))!=len(files):
         raise ValueError("source check requires distinct original SVG filenames")
@@ -22,6 +24,9 @@ def check_originals(src,root,pairs,case,notes):
         name=path.stem
         raw,before=tree(src/path.name)
         final,after=tree(path)
+        if any(k.startswith("local_") and k not in before for k in after):
+            index(raw,before)
+        _,suggested,_=infer(raw,styles,rules.flat)
         if view(raw)!=view(final):
             raise ValueError(name+": changed canvas")
         changed=[]
@@ -54,8 +59,15 @@ def check_originals(src,root,pairs,case,notes):
                 if len(desired)!=1 or not desired & rendered:
                     raise ValueError(f"{name}/{key}: expected glossary {sorted(desired)}, got {shown!r}")
                 changed.append(key)
-            elif rows and not len(node) and shown!=old:
+            elif shown!=old and (not len(node) or not rows):
                 raise ValueError(f"{name}/{key}: unexpected text change {old!r} to {shown!r}")
+            role=suggested.get(key) or source_role(node,styles)
+            if role and tag=="text":
+                for prop,value in styles[role].items():
+                    inline=dict(t.split(":",1) for t in after[key].get("style","").split(";") if ":" in t)
+                    actual={**after[key].attrib,**{k.strip():v.strip() for k,v in inline.items()}}
+                    if actual.get(prop)!=str(value):
+                        raise ValueError(f"{name}/{key}: expected text style {prop}={value}")
         for node in raw.iter():
             tag=local(node.tag)
             key=node.get("id")

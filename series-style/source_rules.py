@@ -166,6 +166,10 @@ class Sources:
             raise ValueError("conflicting roles and styles in style.json")
         self.styles=style.get("roles",style.get("styles",{k:v for k,v in style.items() if k not in meta}))
         self.metadata=meta
+        self.flat=isinstance(self.styles,dict) and bool(self.styles) and all(not isinstance(v,dict) for v in self.styles.values())
+        if self.flat:
+            from plain import style_roles
+            self.styles=style_roles(self.styles)
         if not isinstance(self.styles,dict) or any(not isinstance(v,dict) for v in self.styles.values()):
             raise ValueError("normalize style.json to {roles:{role:{SVG attribute:value}}}")
         self.rows=list(term_rows(files["terms"])) if "terms" in files else []
@@ -331,7 +335,8 @@ class Sources:
             with Image.open(p) as im:
                 size=im.size
                 im.verify()
-            vb=list(map(float,re.split(r"[\s,]+",root.get("viewBox","").strip())))
+            from series import view
+            vb=view(root)
             scale_error=abs(size[0]*vb[3]/(size[1]*vb[2])-1)
             evidence=dict(file=p.name,sha256=sha(p),size=size,viewBox=vb,
                           aspect_delta=round(scale_error,6),check_canvas=scale_error>0.01,

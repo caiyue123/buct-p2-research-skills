@@ -61,6 +61,10 @@ def tree(path):
 
 
 def view(root):
+    if root.get("viewBox") is None:
+        dims=[root.get(a,"").strip().removesuffix("px") for a in ("width","height")]
+        if all(re.fullmatch(r"(?:\d+\.?\d*|\.\d+)",d) for d in dims) and min(map(float,dims))>0:
+            return [0,0,*map(float,dims)]
     v=list(map(float,re.split(r"[\s,]+",root.get("viewBox","").strip())))
     if len(v)!=4 or not all(map(math.isfinite,v)) or min(v[2:])<=0:
         raise ValueError("positive viewBox required")
@@ -95,7 +99,7 @@ def paint(node,values):
         node.set(k,str(v))
 
 
-def place(node,source,prefix,box):
+def place(node,source,prefix,box,isolate=True):
     if local(node.tag)!="g":
         raise ValueError("asset slot must be a dedicated icon group")
     if any(local(e.tag) in ("text","tspan","marker") or e.get("marker-end") or e.get("marker-start") for e in node.iter()):
@@ -116,6 +120,11 @@ def place(node,source,prefix,box):
                 e.set(k,re.sub(r"url\(\s*['\"]?#([^)'\"\s]+)['\"]?\s*\)",lambda m:"url(#"+mapping[m[1]]+")",v))
     scale=min(w/aw,h/ah)
     wrapper=ET.Element("{"+SVG+"}g",{"transform":f"translate({x+(w-aw*scale)/2} {y+(h-ah*scale)/2}) scale({scale}) translate({-left} {-top})"})
+    # An imported SVG is a standalone illustration. Preserve its defaults even inside a coloured slot.
+    if isolate:
+        wrapper.attrib.update({"fill":"black","stroke":"none","color":"black","stroke-width":"1",
+            "stroke-linecap":"butt","stroke-linejoin":"miter","stroke-dasharray":"none",
+            "fill-opacity":"1","stroke-opacity":"1","fill-rule":"nonzero","marker-start":"none","marker-end":"none"})
     asset.tag="{"+SVG+"}g"
     for k in ("x","y","width","height","viewBox","preserveAspectRatio","version"):
         asset.attrib.pop(k,None)
@@ -175,6 +184,13 @@ def role_paint(node,values,deep=False):
     paint(node,values)
     if local(node.tag)!="g":
         return
+    # Pure text groups can contain stale local presentation attributes overriding the group.
+    content=[c for c in node.iter() if c is not node and local(c.tag) not in ("title","desc")]
+    if content and all(local(c.tag) in ("text","tspan","g") for c in content):
+        for child in content:
+            if local(child.tag)=="text":
+                paint(child,values)
+        return
     shapes={"path","rect","circle","ellipse","polygon","polyline","line"}
     # Only a single simple primitive, or an explicitly approved monochrome group.
     direct=[e for e in node if local(e.tag) in shapes]
@@ -191,6 +207,32 @@ def role_paint(node,values,deep=False):
             subset={k:v for k,v in subset.items() if not k.startswith("stroke")}
         if subset:
             paint(child,subset)
+
+
+def sync_tips(idx,roles,styles):
+    """Change only a previously matching solid triangular tip shared by same-colour lines."""
+    targets={i:styles[role] for role,ids in roles.items() for i in ids}
+    uses={}
+    for key,e in idx.items():
+        for k in ("marker-start","marker-end"):
+            ref=re.fullmatch(r"url\(#([^)]+)\)",e.get(k,""))
+            if ref:
+                uses.setdefault(ref[1],[]).append((e,targets.get(key,{}).get("stroke")))
+    for name,lines in uses.items():
+        m=idx[name]
+        if len(m)!=1 or local(m.tag)!="marker" or m[0].get("id") in targets:
+            continue
+        tip=m[0]
+        data=tip.get("d",tip.get("points","")).strip()
+        if (local(tip.tag) not in ("polygon","path") or
+                not re.fullmatch(r"[MLZz\s+,0-9.\-]+",data) or
+                len(re.findall(r"-?(?:\d+\.?\d*|\.\d+)",data))!=6 or
+                tip.get("style") or tip.get("stroke","none")!="none" or not tip.get("fill") or
+                any(tip.get("fill")!=e.get("stroke") or e.get("style") for e,_ in lines)):
+            continue
+        colors={c for _,c in lines}
+        if len(colors)==1 and next(iter(colors)) not in (None,"none","currentColor"):
+            paint(tip,{"fill":next(iter(colors))})
 
 
 def slot_overflow(node,root,parents,box,bounds,scale):
@@ -257,6 +299,8 @@ def ink_bounds(svg,png,figure,engine=None):
     if frames and (abs(sx-sy)>0.01*max(sx,sy) or root.get("preserveAspectRatio","xMidYMid")=="none"):
         raise ValueError("verify preview scale and letterboxing before ink checks")
     labels={i for ids in figure.get("roles",{}).values() for i in ids if local(nodes[i].tag)=="text"}
+    labels.update(n.get("id") for ids in figure.get("roles",{}).values() for i in ids
+                  for n in nodes[i].iter() if local(n.tag)=="text" and n.get("id"))
     required=sorted(set(figure.get("slots",{}))|set(figure.get("terms",{}))|set(frames)|set(swatches)|labels)
     results={}
     # A valid URL and endpoints alone do not prove that the arrowhead was painted.
@@ -283,13 +327,23 @@ def ink_bounds(svg,png,figure,engine=None):
     def white(im):
         return Image.alpha_composite(Image.new("RGBA",im.size,"white"),im.convert("RGBA")).convert("RGB")
     paper=white(original)
+    from visibility import isolated,compare
+    isolated_layers={}
     with tempfile.TemporaryDirectory() as tmp:
         paths=[]
+        refs=[]
         for i,(key,mode) in enumerate(probes):
             test=Path(tmp)/f"{i}.svg"
             out=Path(tmp)/f"{i}.png"
             paths.append((test,out))
             node=nodes[key]
+            if mode=="object" and (key in figure.get("slots",{}) or local(node.tag)=="text"):
+                layer=Path(tmp)/f"ref{i}.svg"
+                proof=layer.with_suffix(".png")
+                pad=isolated(root,key,(ox,oy,vw,vh),(sx,sy),(w,h),layer)
+                if pad:
+                    isolated_layers[key]=(proof,pad)
+                    refs.append((layer,proof))
             reset={e:dict(e.attrib) for e in [node]+clips.get(key,[])}
             try:
                 if mode.startswith("unclipped"):
@@ -304,9 +358,9 @@ def ink_bounds(svg,png,figure,engine=None):
                     e.attrib.clear()
                     e.attrib.update(attrs)
         if paths and engine=="resvg-js":
-            node_render(paths)
+            node_render(paths+refs)
         else:
-            for test,out in paths:
+            for test,out in paths+refs:
                 render(test,out,allow_blank=True)
         for (key,mode),(_,out) in zip(probes,paths):
             with Image.open(out) as alt:
@@ -341,6 +395,10 @@ def ink_bounds(svg,png,figure,engine=None):
             if not bbox:
                 raise ValueError(f"{key}: no visible contribution, check opacity, clipping and occlusion")
             entry={"pixels":mask.histogram()[255],"ink_bounds_px":bbox}
+            if key in isolated_layers:
+                entry.update(compare(*isolated_layers[key],other,mask,key))
+            elif key in figure.get("slots",{}) or local(nodes[key].tag)=="text":
+                entry["review"]="check viewport-dependent geometry visually"
             if key in figure.get("slots",{}):
                 slot=figure["slots"][key]
                 declared=read_box(nodes[key].get("data-box"))
@@ -372,6 +430,22 @@ def ink_bounds(svg,png,figure,engine=None):
                     entry.update(fill_fraction=round(ratio,5),minimum=threshold)
             results[key]=entry
     return results
+
+
+def separate_scripts(node):
+    """A missing subscript glyph can replace the font of a whole run in some SVG engines."""
+    if (local(node.tag)!="text" or len(node) or node.get("text-anchor")!="start"
+        or not re.fullmatch(r"[-+]?[0-9]+(?:\.[0-9]+)?",node.get("y",""))
+        or not re.fullmatch(r"[-+]?[0-9]+(?:\.[0-9]+)?",node.get("x",""))
+        or any(k in node.attrib for k in ("style","rotate","dx","dy","textLength","writing-mode","direction"))):
+        return
+    parts=re.split("([₀-₉]+)",node.text or "")
+    if len(parts)<2 or not parts[0]:
+        return
+    node.text=parts[0]
+    for part in parts[1:]:
+        if part:
+            ET.SubElement(node,"{"+SVG+"}tspan",y=node.get("y")).text=part
 
 
 def wrap_term(node,rules,value):
@@ -559,9 +633,14 @@ def apply(plan,base,out,portable=False,linked_at=None):
     contract=verify_rules(plan,base,pins)
     keep,replacing=revision_scope(plan,base)
     sources=Sources.discover(base,plan)
+    from plain import index as index_missing
     originals={f["name"]:tree(base/f["source"]) for f in plan["figures"]}
+    for f in plan["figures"]:
+        if f.get("index_missing"):
+            index_missing(*originals[f["name"]])
     sources.hints=surface_hints([(name,pair[1]) for name,pair in originals.items()],sources.styles)
     report=[]
+    mapping={}
     for f in plan["figures"]:
         check_stage_roles(plan,f)
         name=f["name"]
@@ -572,9 +651,14 @@ def apply(plan,base,out,portable=False,linked_at=None):
         expected=sources.expect(f,root,idx,plan,base,pins)
         candidate=base/f.get("candidate",f["source"])
         other,second=tree(candidate)
+        if f.get("index_missing"):
+            index_missing(other,second)
         if view(root)!=view(other):
             raise ValueError("changed canvas")
         roles=f["roles"]
+        if f.get("sync_matching_tips"):
+            for table in (idx,second):
+                sync_tips(table,roles,plan["styles"])
         used=set()
         for role,names in roles.items():
             if not names or len(names)!=len(set(names)) or set(names)&used:
@@ -598,7 +682,22 @@ def apply(plan,base,out,portable=False,linked_at=None):
                     wrap_term(index[ident],f["wrap"][ident],t["to"])
         if set(f.get("wrap",{}))-set(f.get("terms",{})):
             raise ValueError("wrap requires a confirmed term")
+        for key in f.get("isolate_subscripts",[]):
+            for table in (idx,second):
+                separate_scripts(table[key])
         slots=f.get("slots",{})
+        isolates=set()
+        ancestry={child:e for e in root.iter() for child in e}
+        for ident in slots:
+            ancestor=idx[ident]
+            while ancestor is not None:
+                if any(k in ("fill","color","style","fill-opacity","fill-rule","marker-start","marker-end")
+                       or k.startswith("stroke") for k in ancestor.attrib):
+                    isolates.add(ident)
+                    break
+                ancestor=ancestry.get(ancestor)
+        def mount(node,source,prefix,area):
+            place(node,source,prefix,area,prefix.removeprefix("asset_") in isolates)
         if "expected_assets" in f and f["expected_assets"]!={k:v["asset"] for k,v in slots.items()}:
             raise ValueError("wrong asset at slot despite possible count match")
         for ident,s in slots.items():
@@ -617,7 +716,7 @@ def apply(plan,base,out,portable=False,linked_at=None):
                     if node.get("style"):
                         node.set("style",";".join(t for t in node.get("style").split(";")
                                 if t.split(":")[0].strip() not in ("opacity","visibility","display")))
-                place(node,base/catalog[s["asset"]]["file"],"asset_"+ident,content_box(s))
+                mount(node,base/catalog[s["asset"]]["file"],"asset_"+ident,content_box(s))
         for required in ["nodes","edges"]:
             ids=f[required]
             if len(set(ids))!=len(ids) or set(ids)-set(idx):
@@ -653,7 +752,7 @@ def apply(plan,base,out,portable=False,linked_at=None):
                 if ident in expected["slots"]:
                     expected["slots"][ident]=(expected["slots"][ident][0],area)
                 for index in (idx,second):
-                    place(index[ident],base/catalog[slot["asset"]]["file"],"asset_"+ident,area)
+                    mount(index[ident],base/catalog[slot["asset"]]["file"],"asset_"+ident,area)
         read,final=tree(svg)
         if fingerprint(root)!=fingerprint(read):
             raise ValueError("serialization drift")
@@ -668,7 +767,17 @@ def apply(plan,base,out,portable=False,linked_at=None):
                 raise ValueError("retained SVG changed or missing: "+name)
             entry["revision"]={"role":"replacement" if name in replacing else "retained" if name in keep else "addition",
                                "prior_svg":keep.get(name),"changed":entry["svg"]!=keep.get(name)}
-        entry["source_checks"]=verify_output(expected,final,place,fingerprint)
+        entry["source_checks"]=verify_output(expected,final,mount,fingerprint)
+        mapping[name]=[]
+        for key in f["nodes"]:
+            group=final[key]
+            words=["".join(n.itertext()) for n in group.iter() if local(n.tag)=="text"]
+            bindings=[dict(slot=n.get("id"),stage=f.get("stages",{}).get(n.get("id")),
+                           asset=slots[n.get("id")]["asset"]) for n in group.iter() if n.get("id") in slots]
+            # Refer to original in-place vector groups when the case supplies no replacement library.
+            original_groups=[n.get("id") for n in group if n.get("id") and local(n.tag)=="g" and
+                not any(local(a.tag)=="text" or a.get("id") in slots for a in n.iter())]
+            mapping[name].append(dict(node=key,labels=words,bindings=bindings,original_groups=original_groups))
         if preview:
             entry.update(preview=preview,ink=ink,ink_corrections=corrections)
             for key,other_key in f.get("separate",[]):
@@ -680,6 +789,7 @@ def apply(plan,base,out,portable=False,linked_at=None):
         report.append(entry)
     sources.finish()
     reuse=copy.deepcopy(plan)
+    reuse["node_map"]=mapping
     reuse.pop("model_review",None)
     if sources.files:
         reuse["source_sha256"]=sources.hashes
