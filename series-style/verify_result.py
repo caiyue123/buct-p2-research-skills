@@ -127,7 +127,7 @@ def audit_files(root,fingerprints,comparisons,audit,pairs):
     return sorted(matched)
 
 
-def check(case_file,root,pairs=None,audit=None):
+def check(case_file,root,pairs=None,audit=None,sources=None):
     case=load(case_file)
     result=load(root/"result.json")
     if not isinstance(result,dict) or result.get("case_id")!=case["case_id"]:
@@ -291,10 +291,22 @@ def check(case_file,root,pairs=None,audit=None):
         raise ValueError(" | ".join(errors))
     comparisons,unpaired=pair_check(root,result,pairs)
     audited=audit_files(root,fingerprints,comparisons,audit,pairs) if audit is not None else None
+    checked_configs={}
+    for rel in fingerprints:
+        file=root/rel
+        if file.suffix.lower()==".json":
+            config=load(file)
+            if isinstance(config,dict) and {"baseline_sha256","figures","styles"}<=config.keys():
+                from reuse import check as check_inputs
+                checked_configs[rel]=check_inputs(config,file.parent)
     if unpaired:
         notes.append("not compared as SVG/PNG pairs: "+", ".join(unpaired))
-    return {"case_id":case["case_id"],"basic_checks":True,"manual_review":notes,
-            "verified_previews":comparisons,"sha256":fingerprints,"audited_figures":audited}
+    coverage={}
+    if sources is not None:
+        from crosscheck import check_originals
+        coverage=check_originals(sources,root,comparisons,case,notes)
+    return {"case_id":case["case_id"],"basic_checks":True,"manual_review":notes,"source_coverage":coverage,
+            "verified_previews":comparisons,"sha256":fingerprints,"audited_figures":audited,"reuse_modes":checked_configs}
 
 
 if __name__=="__main__":
@@ -303,5 +315,6 @@ if __name__=="__main__":
     p.add_argument("root",type=Path)
     p.add_argument("--pairs",type=Path,help='additional list of {"svg":path,"png":path} relative to output')
     p.add_argument("--audit",type=Path,help="trusted audit.json for the complete unmodified series")
+    p.add_argument("--sources",type=Path,help="independently compare a same-name series with the original folder")
     a=p.parse_args()
-    print(json.dumps(check(a.case,a.root,load(a.pairs) if a.pairs else None,a.audit),ensure_ascii=False))
+    print(json.dumps(check(a.case,a.root,load(a.pairs) if a.pairs else None,a.audit,a.sources),ensure_ascii=False))

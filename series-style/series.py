@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import re
 import xml.etree.ElementTree as ET
-from source_rules import Sources, verify_output
+from source_rules import Sources, verify_output, surface_hints, content_box, box as read_box
 
 SVG="http://www.w3.org/2000/svg"
 ET.register_namespace("",SVG)
@@ -193,6 +193,29 @@ def role_paint(node,values,deep=False):
             paint(child,subset)
 
 
+def slot_overflow(node,root,parents,box,bounds,scale):
+    """Project the approved slot to pixels only when the transform is unambiguous."""
+    x,y,w,h=box
+    while node is not root:
+        if local(node.tag)!="g" or "transform" in node.get("style",""):
+            return None
+        transform=node.get("transform","").strip()
+        if transform:
+            m=re.fullmatch(r"translate\(\s*([-+.\d]+)(?:[ ,]+([-+.\d]+))?\s*\)",transform)
+            if not m:
+                return None
+            x+=float(m[1])
+            y+=float(m[2] or 0)
+        node=parents[node]
+    ox,oy,_,_=view(root)
+    sx,sy=scale
+    if abs(sx-sy)>1e-5 or root.get("transform") or root.get("preserveAspectRatio")=="none":
+        return None
+    l,t,r,b=bounds
+    return max(0,math.floor((x-ox)*sx)-l,math.floor((y-oy)*sy)-t,
+               r-math.ceil((x+w-ox)*sx),b-math.ceil((y+h-oy)*sy))
+
+
 def ink_bounds(svg,png,figure,engine=None):
     """Compare actual rendered ink with and without each authorized element."""
     import tempfile
@@ -318,6 +341,12 @@ def ink_bounds(svg,png,figure,engine=None):
             if not bbox:
                 raise ValueError(f"{key}: no visible contribution, check opacity, clipping and occlusion")
             entry={"pixels":mask.histogram()[255],"ink_bounds_px":bbox}
+            if key in figure.get("slots",{}):
+                slot=figure["slots"][key]
+                declared=read_box(nodes[key].get("data-box"))
+                # An outer frame can reserve stroke space but must not expand the source bounds.
+                limit=slot["frame"] if "frame" in slot and declared in (None,slot["frame"]) else slot["box"]
+                entry["overflow_px"]=slot_overflow(nodes[key],root,parents,limit,bbox,(sx,sy))
             if key in frames:
                 x,y,fw,fh=map(float,frames[key])
                 lim=[(x-ox)*sx,(y-oy)*sy,(x+fw-ox)*sx,(y+fh-oy)*sy]
@@ -502,7 +531,14 @@ def revision_scope(plan,base):
     return keep,set(allowed)
 
 
-def apply(plan,base,out):
+def apply(plan,base,out,portable=False,linked_at=None):
+    if linked_at is not None and (portable or "embedded" in plan):
+        raise ValueError("choose portable or linked output")
+    if "embedded" in plan:
+        import tempfile
+        from reuse import unpack
+        with tempfile.TemporaryDirectory() as tmp:
+            return apply(unpack(plan,Path(tmp)),Path(tmp),out,portable=True)
     plan=copy.deepcopy(plan)
     base=Path(base).resolve()
     if len(plan["figures"])<2:
@@ -523,6 +559,8 @@ def apply(plan,base,out):
     contract=verify_rules(plan,base,pins)
     keep,replacing=revision_scope(plan,base)
     sources=Sources.discover(base,plan)
+    originals={f["name"]:tree(base/f["source"]) for f in plan["figures"]}
+    sources.hints=surface_hints([(name,pair[1]) for name,pair in originals.items()],sources.styles)
     report=[]
     for f in plan["figures"]:
         check_stage_roles(plan,f)
@@ -530,7 +568,7 @@ def apply(plan,base,out):
         if not re.fullmatch(r"[\w-]+",name):
             raise ValueError("simple output stem required")
         source=base/f["source"]
-        root,idx=tree(source)
+        root,idx=originals.pop(name)
         expected=sources.expect(f,root,idx,plan,base,pins)
         candidate=base/f.get("candidate",f["source"])
         other,second=tree(candidate)
@@ -579,7 +617,7 @@ def apply(plan,base,out):
                     if node.get("style"):
                         node.set("style",";".join(t for t in node.get("style").split(";")
                                 if t.split(":")[0].strip() not in ("opacity","visibility","display")))
-                place(node,base/catalog[s["asset"]]["file"],"asset_"+ident,s["box"])
+                place(node,base/catalog[s["asset"]]["file"],"asset_"+ident,content_box(s))
         for required in ["nodes","edges"]:
             ids=f[required]
             if len(set(ids))!=len(ids) or set(ids)-set(idx):
@@ -593,7 +631,29 @@ def apply(plan,base,out):
         if fingerprint(root)!=fingerprint(other):
             raise ValueError("non-target structure, text, link or geometry changed")
         svg=out/(name+".svg")
-        ET.ElementTree(other).write(svg,encoding="utf-8",xml_declaration=True)
+        preview=ink=None
+        corrections={}
+        for attempt in range(2):
+            ET.ElementTree(other).write(svg,encoding="utf-8",xml_declaration=True)
+            if not plan.get("preview",True):
+                break
+            preview=render(svg,out/(name+".png"))
+            ink=ink_bounds(svg,out/(name+".png"),f,preview["engine"])
+            spills={i:ink[i]["overflow_px"] for i in slots if ink[i].get("overflow_px")}
+            if not spills:
+                break
+            if attempt or any("ink_inset" in slots[i] or slots[i].get("frame",slots[i]["box"])!=slots[i]["box"] for i in spills):
+                raise ValueError(f"{name}: inspect strokes extending beyond slots {spills}")
+            scale=preview["size"][0]/view(root)[2]
+            for ident,pixels in spills.items():
+                slot=slots[ident]
+                slot["ink_inset"]=(pixels+0.25)/scale
+                area=content_box(slot)
+                corrections[ident]=dict(overflow_px=pixels,inset=slot["ink_inset"])
+                if ident in expected["slots"]:
+                    expected["slots"][ident]=(expected["slots"][ident][0],area)
+                for index in (idx,second):
+                    place(index[ident],base/catalog[slot["asset"]]["file"],"asset_"+ident,area)
         read,final=tree(svg)
         if fingerprint(root)!=fingerprint(read):
             raise ValueError("serialization drift")
@@ -609,9 +669,8 @@ def apply(plan,base,out):
             entry["revision"]={"role":"replacement" if name in replacing else "retained" if name in keep else "addition",
                                "prior_svg":keep.get(name),"changed":entry["svg"]!=keep.get(name)}
         entry["source_checks"]=verify_output(expected,final,place,fingerprint)
-        if plan.get("preview",True):
-            entry["preview"]=render(svg,out/(name+".png"))
-            entry["ink"]=ink_bounds(svg,out/(name+".png"),f,entry["preview"]["engine"])
+        if preview:
+            entry.update(preview=preview,ink=ink,ink_corrections=corrections)
             for key,other_key in f.get("separate",[]):
                 a,b=(entry["ink"][k]["ink_bounds_px"] for k in (key,other_key))
                 if min(a[2],b[2])>max(a[0],b[0]) and min(a[3],b[3])>max(a[1],b[1]):
@@ -633,6 +692,23 @@ def apply(plan,base,out):
         reuse.pop("replace_figures",None)
         reuse["reference_rules"]="rules.json"
     save(out/"rules.json",contract)
+    if portable:
+        from reuse import embed
+        embed(reuse,base,sources.files,out)
+    elif linked_at is not None:
+        # All linked paths are relative to the location of reuse.json, not to the original plan.
+        import os
+        def relative(path):
+            return Path(os.path.relpath((base/path).resolve(),linked_at)).as_posix()
+        for fig in reuse["figures"]:
+            for key in ("source","candidate"):
+                if key in fig:
+                    fig[key]=relative(fig[key])
+        reuse["assets"]={k:relative(v) for k,v in reuse.get("assets",{}).items()}
+        if sources.files:
+            reuse["inputs"]={k:relative(v) for k,v in sources.files.items()}
+        if reuse.get("reference_rules") and not plan.get("lock_retained"):
+            reuse["reference_rules"]=relative(plan["reference_rules"])
     for f in reuse["figures"]:
         f["expected_assets"]={k:v["asset"] for k,v in f.get("slots",{}).items()}
     save(out/"reuse.json",reuse)
@@ -647,8 +723,16 @@ if __name__=="__main__":
     p=argparse.ArgumentParser()
     p.add_argument("plan",type=Path)
     p.add_argument("out",type=Path)
+    p.add_argument("--portable",action="store_true",help="include approved original SVGs, assets and requirement tables inside reuse.json")
+    p.add_argument("--linked-at",type=Path,help="rebase reuse paths for the final folder containing reuse.json")
+    p.add_argument("--review",type=Path,help="per-figure model review and optional permitted palette")
     a=p.parse_args()
-    result=apply(json.loads(a.plan.read_text(encoding="utf-8-sig")),a.plan.parent,a.out)
+    from source_rules import read_json
+    plan=read_json(a.plan)
+    if a.review:
+        from review import bind
+        bind(plan,a.plan.parent,a.review)
+    result=apply(plan,a.plan.parent,a.out,a.portable,a.linked_at)
     for row in result:
         model=row["source_checks"]["model_review"]
         if model and model["check_canvas"]:

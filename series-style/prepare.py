@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import re
 import series
-from source_rules import Sources,local,source_role,box
+from source_rules import Sources,local,source_role,box,surface_hints
 
 
 def profile(root):
@@ -32,6 +32,7 @@ def draft(src,work,paths):
     series.save(work/"inventory.json",{p.name:profile(root) for p,(root,idx) in data.items()})
     files={p.stem:p for p in [src/"style.json",src/"assets_map.json",src/"terms.csv"] if p.is_file()}
     rules=Sources(files)
+    hints=surface_hints([(p.stem,idx) for p,(_,idx) in data.items()],rules.styles)
     plan=dict(basis="original SVG objects and input requirements",preview=True,
               inputs={k:rel(p) for k,p in files.items()},source_sha256=rules.hashes,
               styles=rules.styles,figures=[],assets={},terms={})
@@ -49,11 +50,18 @@ def draft(src,work,paths):
     briefs={}
     for p,(root,idx) in data.items():
         name=p.stem
+        if not re.fullmatch(r"[\w-]+",name):
+            raise ValueError("use a simple output stem for the working copy")
         f=dict(name=name,source=rel(p),roles={},nodes=[],edges=[],slots={},terms={},
                ink_frames={},edge_checks={},separate=[])
         plan["figures"].append(f)
         for key,node in idx.items():
             role=source_role(node,rules.styles)
+            hint=hints.get(name,{}).get(key)
+            if hint:
+                role=hint["role"]
+                uncertain.append(f"{name}/{key}: "+(f"check proposed {role}" if role else "assign surface role or keep_surface")
+                                 +f" against {hint['peers']}")
             if role in rules.styles:
                 f["roles"].setdefault(role,[]).append(key)
             if node.get("data-node") or (local(node.tag)=="g" and re.fullmatch(r"node[-_]?\d+",key)):
@@ -107,7 +115,22 @@ def draft(src,work,paths):
         if len(f["edges"])!=len(f["edge_checks"]):
             uncertain.append(f"{name}: check complex connectors visually, keep their SVG paths")
         briefs[name]=dict(canvas=series.view(root),node_ids=f["nodes"],directed_lines=f["edge_checks"],
+                          surface_matches=hints.get(name,{}),term_matches=rules.matches[name],
                           icons=f["slots"],text_verbatim=labels,roles=f["roles"],style=rules.styles)
+        lines=[f"编辑原图 {name}。保持画布 {series.view(root)[2:]}、位置和科学关系。下列对象名、坐标和素材文件名不印在图上。"]
+        text_by_id=dict(labels)
+        grouped=set()
+        for key in f["nodes"]:
+            ids=[n.get("id") for n in idx[key].iter() if n.get("id")]
+            words=[text_by_id[i] for i in ids if i in text_by_id]
+            grouped.update(ids)
+            images=[Path(plan["assets"][f["slots"][i]["asset"]]).name for i in ids if i in f["slots"]]
+            lines.append(f"{key} {idx[key].get('transform','')}　素材 {images or '沿用原图'}　逐行文字 {words}")
+        lines.extend(f"其他文字 {word!r}" for k,word in labels if k not in grouped)
+        lines.extend(f"{k} 从 {v['start']} 指向 {v['end']}" for k,v in f["edge_checks"].items())
+        lines.append(f"保留全部 {len(f['edges'])} 条连线及方向。依据同一参考图和样式表统一字体、笔画与颜色。")
+        lines.append("样式要求 "+json.dumps(rules.styles,ensure_ascii=False))
+        (work/(name+".txt")).write_text("\n".join(lines)+"\n",encoding="utf8")
     for f in plan["figures"]:
         counts=Counter(f["expected_assets"].values())
         f["counts"]={name:counts[name] for name in plan["assets"]}
@@ -117,7 +140,7 @@ def draft(src,work,paths):
     if unused:
         uncertain.append(f"Check unused glossary rows {unused} against scope and mixed text.")
     series.save(work/"plan.json",plan)
-    series.save(work/"briefs.json",dict(review=uncertain,figures=briefs))
+    series.save(work/"briefs.json",dict(review=uncertain,figures=briefs,style_metadata=rules.metadata))
     return plan,uncertain
 
 
