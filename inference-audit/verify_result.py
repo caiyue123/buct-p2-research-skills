@@ -5,6 +5,7 @@ import math
 import zipfile
 import xml.etree.ElementTree as ET
 import hashlib
+import re
 from posixpath import normpath
 from pathlib import Path
 
@@ -30,10 +31,19 @@ def load(p):
                       parse_constant=finite,parse_float=finite)
 
 
+def equivalent(a,b):
+    if isinstance(a,bool) or isinstance(b,bool):return a is b
+    if isinstance(a,list) and isinstance(b,list):
+        return len(a)==len(b) and all(equivalent(x,y) for x,y in zip(a,b))
+    if isinstance(a,dict) and isinstance(b,dict):
+        return a.keys()==b.keys() and all(equivalent(a[k],b[k]) for k in a)
+    return a==b
+
+
 def check(case_file,root):
     case=load(case_file)
     result=load(root/"result.json")
-    if not isinstance(result,dict) or result.get("case_id")!=case["case_id"]:
+    if not isinstance(result,dict) or "case_id" not in result or not equivalent(result["case_id"],case["case_id"]):
         raise ValueError("case_id mismatch")
     errors=[]
     notes=[]
@@ -41,6 +51,9 @@ def check(case_file,root):
     def artifact(s,key):
         if not isinstance(s,str) or not s.strip():
             errors.append(key+" must be a file path")
+            return
+        if "\x00" in s:
+            errors.append("invalid path for "+key)
             return
         p=(root/s).resolve()
         if not p.is_relative_to(root.resolve()) or not p.is_file() or not p.stat().st_size:
@@ -106,12 +119,18 @@ def check(case_file,root):
                     if im.format!={".png":"PNG",".jpg":"JPEG",".jpeg":"JPEG",".tif":"TIFF",".tiff":"TIFF"}[ext]:
                         errors.append(key+" image format mismatch")
 
+    def file_field(k,value):
+        if k in ("editable_source","export_artifact"):return True
+        return (k in ("figure","plot","report","script","image","chart") or k.endswith("_path")) and (
+            isinstance(value,str) and len(value)<512 and
+            re.fullmatch(r"[^\r\n]+\.(?:png|jpe?g|svg|tiff?|pdf|csv|xlsx|json|md|py|pptx|docx|txt|tsv|html)",value,re.I))
+
     def fields(data,spec,path):
         if isinstance(spec,list):
             for item in spec:
                 if isinstance(item,str) and item not in data:
                     errors.append("missing "+path+item)
-                elif isinstance(item,str) and item in ("editable_source","export_artifact") and isinstance(data[item],str):
+                elif isinstance(item,str) and file_field(item,data[item]):
                     artifact(data[item],path+item)
                 elif isinstance(item,dict) and ("name" in item or "key" in item):
                     fields(data,{item.get("name",item.get("key")):item},path)
@@ -122,6 +141,9 @@ def check(case_file,root):
             notes.append("inspect contract manually "+path)
             return
         schema=isinstance(spec.get("properties"),dict)
+        if schema:
+            for k in ("oneOf","anyOf","allOf","if","not","$ref","dependentRequired","patternProperties"):
+                if k in spec:notes.append("inspect schema clause "+path+k)
         if schema and spec.get("additionalProperties") is False:
             for extra in set(data)-set(spec["properties"]):
                 errors.append("undeclared field "+path+extra)
@@ -153,9 +175,9 @@ def check(case_file,root):
                     kind=next(x for x in kind if x!="null")
             if kind is None and "properties" in rule:
                 kind="object"
-            if "enum" in rule and value not in rule["enum"]:
+            if "enum" in rule and not any(equivalent(value,opt) for opt in rule["enum"]):
                 errors.append("unexpected enum "+loc)
-            if "const" in rule and value!=rule["const"]:
+            if "const" in rule and not equivalent(value,rule["const"]):
                 errors.append("unexpected constant "+loc)
             if kind in ("path","file","file_path"):
                 if "value" in rule and value!=rule["value"]:
@@ -172,18 +194,31 @@ def check(case_file,root):
                 elif kind=="array":
                     if not rule.get("minItems",0)<=len(value)<=rule.get("maxItems",math.inf):
                         errors.append("wrong array length "+loc)
+                    if rule.get("uniqueItems") is True:
+                        def token(v):
+                            if isinstance(v,dict):return ("object",tuple(sorted((n,token(t)) for n,t in v.items())))
+                            if isinstance(v,list):return ("array",tuple(map(token,v)))
+                            return ("bool",v) if isinstance(v,bool) else v
+                        if len(set(map(token,value)))!=len(value):errors.append("duplicate array entry "+loc)
                     if "items" in rule and isinstance(rule["items"],(str,dict)):
                         for i,entry in enumerate(value):
                             fields({"item":entry},{"item":rule["items"]},f"{loc}[{i}].")
                 elif kind=="string":
                     if not rule.get("minLength",0)<=len(value)<=rule.get("maxLength",math.inf):
                         errors.append("wrong string length "+loc)
-                    if rule.get("format") in ("path","file","file_path") or k in ("editable_source","export_artifact"):
+                    if "pattern" in rule and not re.search(rule["pattern"],value):
+                        errors.append("wrong string pattern "+loc)
+                    if rule.get("format") in ("path","file","file_path") or file_field(k,value):
                         artifact(value,loc)
                 elif kind in ("number","integer"):
                     if not rule.get("minimum",-math.inf)<=value<=rule.get("maximum",math.inf):
                         errors.append("number out of range "+loc)
+                    if any((op=="exclusiveMinimum" and value<=rule[op]) or
+                           (op=="exclusiveMaximum" and value>=rule[op])
+                           for op in ("exclusiveMinimum","exclusiveMaximum") if type(rule.get(op)) in (int,float)):
+                        errors.append("number outside exclusive bound "+loc)
             else:
+                if file_field(k,value):artifact(value,loc)
                 notes.append("inspect field constraints "+loc)
     fields(result,case["output_contract"],"")
     if errors:

@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import platform
+import os
 import sqlite3
 from collections import Counter, defaultdict
 from contextlib import closing
@@ -18,7 +19,16 @@ def sha(p):
 
 
 def get(p):
-    return json.loads(Path(p).read_text(encoding="utf-8-sig"))
+    def exact_object(items):
+        obj={}
+        for key,value in items:
+            if key in obj:raise ValueError("duplicate JSON key: "+key)
+            obj[key]=value
+        return obj
+    def reject_number(token):
+        raise ValueError("nonfinite JSON number: "+token)
+    return json.loads(Path(p).read_text(encoding="utf-8-sig"),
+                      object_pairs_hook=exact_object,parse_constant=reject_number)
 
 
 def put(p,x):
@@ -36,6 +46,12 @@ def table(p,fields,rows):
         w.writerows(rows)
 
 
+def sql_code(sql):
+    """Blank SQLite comments, quoted tokens and named bindings for keyword checks only."""
+    token = r"""--[^\n]*|/\*.*?(?:\*/|\Z)|'(?:''|[^'])*'|"(?:""|[^"])*"|\x60(?:\x60\x60|[^\x60])*\x60|\[[^\]]*\]|[:@$][\w$]+"""
+    return re.sub(token," ",sql,flags=re.S).strip()
+
+
 def confirm_population(db,plan,fields,records):
     """Reconcile the requested unit of analysis before any exclusions or deduplication."""
     spec=plan.get("population")
@@ -43,7 +59,7 @@ def confirm_population(db,plan,fields,records):
     # Require a separate denominator for explicit joins. Indirect joins via views
     # and other relational operations still need a workorder-level decision.
     if spec is None:
-        if re.search(r"\bjoin\b",statement,re.I):
+        if re.search(r"(?<![\w$])join(?![\w$])",sql_code(statement),re.I):
             raise ValueError("JOIN requires population.sql, key and basis for an independent comparison")
         return {"status":"not supplied","rows_after_query":len(records)}
     query=spec.get("sql","").strip()
@@ -51,7 +67,7 @@ def confirm_population(db,plan,fields,records):
     if (not spec.get("basis") or not isinstance(keys,list) or not keys or
             len(set(keys))!=len(keys) or not all(isinstance(k,str) and k in fields for k in keys)):
         raise ValueError("population requires an explicit basis and valid key columns")
-    if not re.match(r"^(select|with)\b",query,re.I):
+    if not re.match(r"^(select|with)\b",sql_code(query),re.I):
         raise ValueError("population check requires a read-only reference query")
     normalize=lambda sql:" ".join(sql.rstrip(" ;").lower().split())
     if normalize(query)==normalize(statement) and spec.get("params",[])==plan.get("params",[]):
@@ -96,7 +112,7 @@ def source(c,base):
             db.execute("PRAGMA trusted_schema=OFF")
             schema=db.execute("SELECT name,sql FROM sqlite_master WHERE type IN ('table','view') ORDER BY name").fetchall()
             q=c["sql"]
-            if q.strip().split()[0].lower() not in ("select","with"):
+            if not re.match(r"^(select|with)\b",sql_code(q),re.I):
                 raise ValueError("SELECT query required")
             cur=db.execute(q,c.get("params",[]))
             fields=[col[0] for col in cur.description]
@@ -104,6 +120,7 @@ def source(c,base):
             meta["population"]=confirm_population(db,c,fields,rows)
             meta.update(sql=q,params=c.get("params",[]),schema=schema,sqlite=sqlite3.sqlite_version)
     else:
+        if "population" in c:raise ValueError("population.sql requires a SQLite input")
         with path.open(encoding=c.get("encoding","utf-8-sig"),newline="") as f:
             it=csv.reader(f,delimiter=c.get("delimiter",","),strict=True)
             fields=next(it,[])
@@ -116,7 +133,7 @@ def source(c,base):
     return [dict(zip(fields,r)) for r in rows],meta
 
 
-def units(c,keep,excluded,rows,meta,raw,missing):
+def units(c,keep,excluded,rows,meta,raw,missing,allow_empty=False):
     """Preserve all contributors. A technical repeat and a duplicate import are different."""
     uid=c.get("unit_id")
     pair=c.get("pair")
@@ -166,21 +183,73 @@ def units(c,keep,excluded,rows,meta,raw,missing):
     used=[i for link in links for i in link["records"]]
     if sorted(used+[i+1 for i in excluded])!=list(range(1,len(rows)+1)):
         raise ValueError("source records do not partition into included and excluded")
+    # Track records that disappeared entirely and units that still contributed other readings.
+    by_record={i:link for link in links for i in link["records"]}
+    column=uid or pair
+    group=c.get("group")
+    original,retained,affected=(defaultdict(set) for _ in range(3))
+    counts=defaultdict(Counter)
+    flow=[]
+    for i,row in enumerate(rows,1):
+        arm=(None if missing(group,row[group]) else raw(row[group])) if group else "all"
+        item=raw(row[column]) if column and not missing(column,row[column]) else None
+        if item is not None:original[arm].add(item)
+        link=by_record.get(i)
+        reasons=excluded.get(i-1,[])
+        counts[arm]["raw"]+=1
+        if link:
+            counts[arm]["contributing"]+=1
+            if item is not None:retained[arm].add(item)
+        elif reasons==["duplicate"]:
+            counts[arm]["duplicate"]+=1
+        else:
+            counts[arm]["other_excluded"]+=1
+            if item is not None:affected[arm].add(item)
+        flow.append([i,arm,item,"used" if link else "|".join(reasons),
+                     link["record"] if link else None,link["value"] if link else None])
+    flows=[]
+    for arm,count in counts.items():
+        part=dict(group=arm,**{k:count[k] for k in ("raw","contributing","duplicate","other_excluded")})
+        if column:
+            part.update(known_units=len(original[arm]),retained_units=len(retained[arm]),
+                        excluded_units=len(original[arm]-retained[arm]),
+                        partially_excluded_units=len(affected[arm]&retained[arm]))
+        flows.append(part)
+    meta.update(record_map=flow,group_flow=flows)
     meta.update(unit_column=uid or pair,unit_links=links,n_independent=len({item for item,g in members}),
                 contributed_readings=len(used),reduced_readings=len(used)-len(reduced))
-    if not reduced:raise ValueError("no eligible records after pair policy")
+    if not reduced and not allow_empty:raise ValueError("no eligible records after pair policy")
     return reduced
 
 
-def cohort(c,base):
-    rows,meta=source(c,base)
+def cohort(c,base,*,snapshot=None,allow_empty=False):
+    rows,meta=source(c,base) if snapshot is None else snapshot
+    meta=dict(meta)
     y,x,g=c["y"],c.get("x"),c.get("group")
+    if x and x==y:raise ValueError("x and y must reference distinct measurements")
+    if x and c.get("method") not in ("pearson","spearman","linear","describe"):
+        raise ValueError("unused x could silently remove rows; omit x for this analysis")
     pair=c.get("pair")
     keys=c.get("key",[])
     if not isinstance(keys,list) or not all(isinstance(k,str) for k in keys):
         raise ValueError("key must be a list of columns")
+    if len(set(keys))!=len(keys):raise ValueError("duplicate column in key")
+    if c.get("duplicates")=="collapse_exact" and not keys:
+        raise ValueError("collapse_exact requires an explicit record key")
     needed=set(keys+[k for k in [y,x,g,pair,c.get("unit_id")] if k])
     numeric=c.get("numeric_missing",{})
+    for name in ("missing","bounds"):
+        spec=c.get(name,{})
+        if not isinstance(spec,dict) or set(spec)-(needed if name=="missing" else {x,y}):
+            raise ValueError(name+" must only reference fields used in this analysis")
+        for field,values in spec.items():
+            if not isinstance(values,list):
+                raise ValueError(name+" requires a list per field")
+            if name=="bounds":
+                if len(values)!=2 or any(v is not None and (type(v) not in (int,float) or not math.isfinite(v)) for v in values):
+                    raise ValueError("bounds require two finite numbers or null limits")
+                if None not in values and values[0]>values[1]:
+                    raise ValueError("bounds reversed for "+field)
     if set(numeric)-{y,x}:raise ValueError("numeric_missing applies to numeric measurements only")
     if any(not isinstance(v,list) or not all(Decimal(str(k)).is_finite() for k in v) for v in numeric.values()):
         raise ValueError("use finite numeric missing codes")
@@ -264,17 +333,20 @@ def cohort(c,base):
             excluded[i]=issues
         else:
             keep.append(dict(record=i+1,group=level,x=b,y=a,pair=block))
-    if not keep:
+    if not keep and not allow_empty:
         raise ValueError("no eligible records; inspect units, query and exclusions")
-    keep=units(c,keep,excluded,rows,meta,raw,missing)
+    keep=units(c,keep,excluded,rows,meta,raw,missing,allow_empty)
     levels=list(dict.fromkeys(r["group"] for r in keep))
     order=c.get("order",sorted(levels))
-    if len(set(order))!=len(order) or set(order)!=set(levels):
+    if len(set(order))!=len(order) or set(levels)-set(order) or (not allow_empty and set(order)!=set(levels)):
         raise ValueError(f"missing or unexpected group, observed {levels}")
     flagged=[]
     summaries=[]
     for grp in order:
         sub=[r for r in keep if r["group"]==grp]
+        if not sub and allow_empty:
+            summaries.append(dict(group=grp,n=0,mean=None,sd=None,min=None,q1=None,median=None,q3=None,max=None))
+            continue
         arr=np.array([r["y"] for r in sub])
         q1,med,q3=np.percentile(arr,[25,50,75])
         iqr=q3-q1
@@ -292,9 +364,23 @@ def cohort(c,base):
     return dict(log=meta,rows=keep,summary=summaries,order=order)
 
 
-def save_cohort(data,c,out):
+def saved_plan(c,base,out):
+    """Resolve the input from the original plan and rebase it for the saved copy."""
+    target=(Path(base)/c["input"]).resolve()
+    try:
+        link=Path(os.path.relpath(target,Path(out).resolve()))
+    except ValueError:  # Drive letters differ on Windows.
+        link=target
+    if (Path(out)/link).resolve()!=target:
+        raise ValueError("could not preserve input path for saved plan")
+    return dict(c,input=link.as_posix())
+
+
+def save_cohort(data,c,out,base=None):
     put(out/"cohort.json",data)
-    put(out/"plan.json",c)
+    put(out/"plan.json",saved_plan(c,base,out) if base is not None else c)
+    table(out/"record-map.csv",["record","group","unit_id","status","analysis_record","analysis_value"],
+          data["log"]["record_map"])
     table(out/"analysis.csv",["record","group","x","y","pair"],
           [[r[k] for k in ("record","group","x","y","pair")] for r in data["rows"]])
     table(out/"unit-map.csv",["record","unit","group","contributors","value"],
