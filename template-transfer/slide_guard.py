@@ -105,7 +105,10 @@ def figure(item,base):
     args=["-f",p,"-l",p]
     def invoke(args):
         return subprocess.run(args,check=True,timeout=40,capture_output=True).stdout
-    tree=ET.fromstring(invoke(["pdftotext",*args,"-bbox",str(src),"-"]))
+    import re
+    xml=invoke(["pdftotext",*args,"-enc","UTF-8","-bbox",str(src),"-"])
+    # Some fonts use control characters as word separators in Poppler's bbox text.
+    tree=ET.fromstring(re.sub(rb"[\x00-\x08\x0b\x0c\x0e-\x1f]",b" ",xml))
     page=tree.find(".//{*}page")
     if page is None or x+w>float(page.get("width")) or y+h>float(page.get("height")):raise ValueError("clip outside paper")
     words=[]

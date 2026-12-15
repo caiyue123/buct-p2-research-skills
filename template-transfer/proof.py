@@ -63,6 +63,7 @@ def inspect(plan,folder,base=None):
                 if [row["page"],*issue] not in problems:
                     problems.append([row["page"],*issue])
     save(folder/"render-check.json",dict(binding=binding,pages=checks,alerts=issues))
+    evidence=load(folder/"evidence-check.json")
     mapping=[]
     for i,(text,slide,p) in enumerate(zip(pages,slides,plan["pages"]),1):
         labels=[s["text"] for s in slide["shapes"] if s.get("text","").strip()]
@@ -79,11 +80,21 @@ def inspect(plan,folder,base=None):
                 problems.append([i,"recheck rendered text against shape",s["id"]])
         mapping.append(dict(slide=i,claim=p["claim"],sources=p["sources"],seconds=p["seconds"],
                             layout=slide["layout"],changes=audit["changes"][i-1],notes=slide["notes"],
-                            visible_anchors=expected,rendered_characters=len(text)))
+                            visible_anchors=expected,rendered_characters=len(text),
+                            provenance=[a["sha256"] for a in audit["evidence"] if a["slide"]==i],
+                            fact_checks=[v for v in evidence["statements"] if v["slide"]==i],
+                            timing=evidence["pacing"][i-1]))
     draft=dict(case_id=plan["case_id"],status="partial",editable_source=source.name,export_artifact=pdf.name,
-               content_map=mapping,compliance_checks=dict(pages=len(pages),pptx_sha256=sha(source),pdf_sha256=sha(pdf),
+               content_map=mapping,compliance_checks=dict(plan_sha256=audit["plan_hash"],pages=len(pages),pptx_sha256=sha(source),pdf_sha256=sha(pdf),
                export_binding=binding,duration_seconds=sum(p["seconds"] for p in plan["pages"]),manual_visual_review="pending"),
                exceptions=problems)
+    # Some exporters outline angled text. Never infer visibility from the source.
+    angled=[]
+    for i,slide in enumerate(slides,1):
+        for s in slide["shapes"]:
+            if s.get("rotation") and [i,"recheck rendered text against shape",s["id"]] in problems:
+                angled.append(dict(slide=i,object=s["id"],angle=s["rotation"],text=s["text"]))
+    if angled:draft["compliance_checks"]["rotated_text_pending"]=angled
     save(folder/"result-draft.json",draft)
     return draft
 

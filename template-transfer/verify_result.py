@@ -30,7 +30,64 @@ def load(p):
                       parse_constant=finite,parse_float=finite)
 
 
-def check(case_file,root):
+def consistency(data,root,plan_path=None):
+    from deck import extract,norm,sha,load,inventory
+    from evidence import VAL,dec
+    from facts import check as observations
+    rows=data.get("content_map")
+    if not isinstance(rows,list) or not rows or not all(isinstance(r,dict) and 'slide' in r for r in rows):return
+    plan=load(plan_path) if plan_path else None
+    refs=plan_path.parent if plan_path else root
+    if plan:
+        import hashlib
+        digest=hashlib.sha256(json.dumps(plan,sort_keys=True).encode()).hexdigest()
+        if (data.get("compliance_checks") or {}).get("plan_sha256",digest)!=digest:raise ValueError("stale plan")
+    if any(type(r['slide'])!=int or r['slide']!=j for j,r in enumerate(rows,1)):raise ValueError('incomplete or duplicate page index')
+    clocks=[r.get('seconds') for r in rows]
+    amount=plan['seconds'] if plan else (data.get('compliance_checks') or {}).get('duration_seconds')
+    if amount is not None and (not all(type(t)==int and t>0 for t in clocks) or sum(clocks)!=amount):
+        raise ValueError('duration mismatch')
+    docs={}
+    source=data.get("editable_source")
+    pages=None
+    if isinstance(source,str) and source.lower().endswith('.pptx'):
+        file=(root/source).resolve()
+        if not file.is_relative_to(root.resolve()):raise ValueError('source path outside delivery')
+        pages=inventory(file)['pages']
+        if len(pages)!=len(rows):raise ValueError("wrong content_map length")
+    if plan and (len(rows)!=plan['count'] or data['case_id']!=plan['case_id']):raise ValueError("wrong case/plan")
+    for i,row in enumerate(rows):
+        if plan:
+            for k in ('sources','claim','seconds'):
+                if row.get(k)!=plan['pages'][i].get(k):raise ValueError(f"page {i+1}: plan mismatch {k}")
+        if not row.get('sources'):raise ValueError('missing page evidence')
+        texts=[]
+        for n,a in enumerate(row['sources']):
+            if not isinstance(a,dict) or not all(k in a for k in ('file','quote','page')):
+                if plan:raise ValueError("missing locator details")
+                continue
+            p=(refs/a['file']).resolve()
+            if not plan and not p.is_relative_to(root.resolve()):raise ValueError('external evidence needs --plan')
+            if not p.is_file():raise ValueError(f"page {i+1}: unknown evidence file")
+            if p not in docs:docs[p]=(extract(p),sha(p))
+            doc,digest=docs[p]
+            if type(a['page'])!=int or not 1<=a['page']<=len(doc) or not norm(a['quote']) or norm(a['quote']) not in norm(doc[a['page']-1]):
+                raise ValueError(f"page {i+1}: wrong source locator")
+            if 'provenance' in row and row['provenance'][n]!=digest:raise ValueError("evidence digest mismatch")
+            texts.append(a['quote'])
+        if pages:
+            pg=pages[i]
+            if 'notes' in row and row['notes']!=pg['notes']:raise ValueError("stale notes")
+            if 'layout' in row and row['layout']!=pg['layout']:raise ValueError("wrong slide layout")
+            if not plan and texts:
+                support=' '.join(texts+[pg['notes']]+[s.get('text','') for s in pg['shapes']])
+                numbers={dec(m[1]) for m in VAL.finditer(support)}
+                if any(dec(m[1]) not in numbers for m in VAL.finditer(row.get('claim',''))):
+                    raise ValueError("unsupported numeric claim")
+            if plan and data.get("status")=="completed" and any(v['status']=='conflict' for v in observations(plan['pages'][i],pg)):
+                raise ValueError("unresolved factual conflict")
+
+def check(case_file,root,plan_path=None):
     case=load(case_file)
     result=load(root/"result.json")
     if not isinstance(result,dict) or result.get("case_id")!=case["case_id"]:
@@ -196,6 +253,7 @@ def check(case_file,root):
             errors.append("stale export binding")
     if errors:
         raise ValueError(" | ".join(errors))
+    consistency(result,root,plan_path)
     return {"case_id":case["case_id"],"basic_checks":True,"manual_review":notes,"sha256":fingerprints}
 
 
@@ -203,5 +261,6 @@ if __name__=="__main__":
     p=argparse.ArgumentParser()
     p.add_argument("case",type=Path)
     p.add_argument("root",type=Path)
+    p.add_argument("--plan",type=Path)
     a=p.parse_args()
-    print(json.dumps(check(a.case,a.root),ensure_ascii=False))
+    print(json.dumps(check(a.case,a.root,a.plan),ensure_ascii=False))

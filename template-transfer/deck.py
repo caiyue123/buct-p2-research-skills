@@ -1,5 +1,7 @@
 """Native template, evidence and slide tooling. Coordinates are inches. Slide numbers start at 1."""
 from pathlib import Path
+from copy import deepcopy
+import flow,facts
 import argparse
 import hashlib
 import re
@@ -64,6 +66,9 @@ def info(s):
         v.update(slot=s.placeholder_format.idx,placeholder=str(s.placeholder_format.type))
     if s.has_text_frame:
         v["text"]=s.text
+        sizes=[p.font.size for p in s.text_frame.paragraphs if p.font.size is not None]
+        if not sizes:sizes=[r.font.size for p in s.text_frame.paragraphs for r in p.runs if r.font.size is not None]
+        if sizes:v["base_pt"]=max(sizes).pt
         v["scripts"]=[[i,j,run.text,run._r.rPr.get("baseline")]
           for i,paragraph in enumerate(s.text_frame.paragraphs) for j,run in enumerate(paragraph.runs)
           if run._r.rPr is not None and run._r.rPr.get("baseline") not in (None,"0")]
@@ -194,6 +199,9 @@ def chartdata(item):
 
 def add(slide,item,base):
     kind=item["kind"]
+    ph=None
+    if kind!="text" and "slot" in item:
+        ph=deepcopy(slot(slide,item["slot"])._element.find("./*/{*}nvPr/{*}ph"))
     if kind=="text" and "slot" in item:
         s=fill(slot(slide,item["slot"]),item["text"])
     else:
@@ -228,6 +236,11 @@ def add(slide,item,base):
                 from pptx.dml.color import RGBColor
                 chart=s.chart
                 chart.has_title=False
+                if chart.has_legend:
+                    from pptx.enum.chart import XL_LEGEND_POSITION
+                    chart.legend.position=XL_LEGEND_POSITION.BOTTOM
+                    chart.legend.include_in_layout=False
+                    chart.legend.font.size=Pt(14)
                 axis=chart.value_axis
                 axis.has_major_gridlines=True
                 axis.major_gridlines.format.line.color.rgb=RGBColor.from_string("D6E1EA")
@@ -269,6 +282,21 @@ def add(slide,item,base):
     if kind=="text" and "slot" in item and "pt" in item:
         for para in s.text_frame.paragraphs:
             para.font.size=Pt(float(item["pt"]))
+    if ph is not None:
+        nv=s._element.find("./*/{*}nvPr")
+        if nv is not None:nv.insert(0,ph)
+    if item.get("compact") and kind=="text":
+        tf=s.text_frame
+        tf.margin_top=tf.margin_bottom=Pt(0)
+        tf.margin_left=tf.margin_right=Pt(1)
+        from pptx.enum.text import MSO_AUTO_SIZE
+        tf.auto_size=MSO_AUTO_SIZE.NONE
+        for par in tf.paragraphs:
+            par.space_after=par.space_before=Pt(0)
+            par.line_spacing=1.0
+            if item.get("accent"):
+                from pptx.enum.dml import MSO_THEME_COLOR
+                par.font.color.theme_color=MSO_THEME_COLOR.ACCENT_1
     if "name" in item:
         s.name=item["name"]
     return s
@@ -312,6 +340,23 @@ def edit(slide,op):
     return dict(before=before,after=info(s))
 
 
+def rotate_text(source,target):
+    # An angle-only xfrm may drop the inherited position in PowerPoint. Always write
+    # both off and ext. Keep the native placeholder and fit the rotated corners in it.
+    if target.is_placeholder:
+        x,y,w,h=target.left,target.top,target.width,target.height
+        sw,sh=source.width,source.height
+        ensure(all(v is not None for v in (x,y,w,h,sw,sh)) and min(w,h,sw,sh)>0,"invalid rotated frame")
+        _,_,bw,bh=flow.bounds([0,0,sw,sh],source.rotation)
+        scale=min(w/bw,h/bh,1.35)
+        rw,rh=round(sw*scale),round(sh*scale)
+        target.left,target.top=x+(w-rw)//2,y+(h-rh)//2
+        target.width,target.height=rw,rh
+        from pptx.enum.text import MSO_VERTICAL_ANCHOR
+        target.text_frame.vertical_anchor=MSO_VERTICAL_ANCHOR.MIDDLE
+    target.rotation=source.rotation
+
+
 def transplant(slide,source,mapping,base,zones=()):
     old={s.shape_id:s for s in source.shapes}
     ensure(len(old)==len(source.shapes),"duplicate source ID")
@@ -334,6 +379,7 @@ def transplant(slide,source,mapping,base,zones=()):
                 lines=[dict(text=p.text,level=p.level) for p in s.text_frame.paragraphs]
                 new=add(slide,dict(dest,kind="text",text=lines),base)
                 native.text_into(s,new)
+                if s.rotation:rotate_text(s,new)
             else:
                 raise ValueError("unsupported object "+str(s.shape_type)+" requires a native adapter")
             ensure(native.content(info(s))==native.content(info(new)),"content changed in transfer")
@@ -428,8 +474,10 @@ def make(plan_file,out,resume=None):
     base=plan_file.parent
     plan=load(plan_file)
     mode=plan["mode"]
+    ensure(not plan.get("pending_pages"),"resolve pending page mappings first")
     ensure(mode in ("build","edit","transfer"),"invalid mode")
     anchors=evidence(plan,base)
+    for page in plan["pages"]:facts.check(page,{"shapes":[],"notes":""})
     template=base/plan["template"]
     source=base/plan["start"] if mode!="build" else None
     original=Presentation(str(source)) if source else None
@@ -517,6 +565,7 @@ def make(plan_file,out,resume=None):
                 ensure(native.content(old)==native.content(new),f"saved slide {i+1} lost object content")
                 b=positions[move["target_id"]]
                 if not b:continue
+                b=flow.bounds(b,new.get("rotation",0))
                 for zone in edits[i]["keep_clear"]:
                     a=zone["box"]
                     overlap=math.prod(max(0,min(a[j]+a[j+2],b[j]+b[j+2])-max(a[j],b[j])) for j in range(2))
@@ -524,11 +573,27 @@ def make(plan_file,out,resume=None):
                         issues.append([i+1,move["target_id"],"protected template region",zone["name"],round(overlap,4)])
         for s in slide["shapes"]:
             if s["box"]:
-                x,y,w,h=s["box"]
+                x,y,w,h=flow.bounds(s["box"],s.get("rotation",0))
                 if min(x,y)<-.015 or x+w>actual["size"][0]+.015 or y+h>actual["size"][1]+.015:
                     issues.append([i+1,s["id"],"object outside slide"])
+    if mode=="build":
+        from itertools import combinations
+        for i,(pg,sl) in enumerate(zip(plan["pages"],actual["pages"]),1):
+            for item,change in zip(pg["items"],edits[i-1]["changes"]):
+                if "slot" in item:
+                    actual_item=next(s for s in sl["shapes"] if s["id"]==change["id"])
+                    ensure(actual_item.get("slot")==item["slot"],"missing build slot binding")
+            shapes=[s for s in sl["shapes"] if not s.get("empty_placeholder") and s.get("box")]
+            for a,b in combinations(shapes,2):
+                if flow.overlap(a["box"],b["box"])>.005:
+                    issues.append([i,a["id"],b["id"],"inspect build overlap"])
+            zones=list(pg.get("keep_clear",[]))+slide_guard.protected(pres.slides[i-1],pres.slide_width,pres.slide_height)
+            edits[i-1]["keep_clear"]=zones
+            for s in shapes:
+                for z in zones:
+                    if flow.overlap(s["box"],z["box"])>.001:issues.append([i,s["id"],"protected template region",z["name"]])
     tracked=[dict(slide=i,**f) for i,(page,slide) in enumerate(zip(plan["pages"],actual["pages"]),1)
-             for f in citations(page,slide)]
+             for f in [*citations(page,slide),*facts.check(page,slide)]]
     issues.extend([v["slide"],v["object"],"cited value conflicts: "+v["label"]]
                   for v in tracked if v["status"]=="conflict")
     previous=stale(initial["pages"],actual["pages"]) if mode=="edit" else []

@@ -2,7 +2,7 @@
 import argparse
 from pathlib import Path
 from itertools import combinations
-import native
+import native,flow
 from deck import inventory,load,save,ensure,sha
 
 
@@ -36,7 +36,7 @@ def check(start,folder):
             if not b["box"]:
                 issues.append([b["id"],"missing geometry"])
                 continue
-            x,y,w,h=b["box"]
+            x,y,w,h=flow.bounds(b["box"],b.get("rotation",0))
             if min(w,h)<=0 or min(x,y)<-.01 or x+w>new["size"][0]+.01 or y+h>new["size"][1]+.01:
                 issues.append([b["id"],"outside page or invalid extent"])
             if b.get("image") and a["box"] and h and a["box"][3] and abs(w/h-a["box"][2]/a["box"][3])>.01:
@@ -55,6 +55,7 @@ def check(start,folder):
             for tid in targets:
                 b=after[tid]["box"]
                 if b is None:continue
+                b=flow.bounds(b,after[tid].get("rotation",0))
                 width,height=[max(0,min(zone[j]+zone[j+2],b[j]+b[j+2])-max(zone[j],b[j])) for j in range(2)]
                 if width*height>.001:
                     issues.append([tid,"protected template region",keep["name"],round(width*height,3)])
@@ -62,6 +63,8 @@ def check(start,folder):
             a,b=after[left]["box"],after[right]["box"]
             if not a or not b:
                 continue
+            a=flow.bounds(a,after[left].get("rotation",0))
+            b=flow.bounds(b,after[right].get("rotation",0))
             w,h=[max(0,min(a[j]+a[j+2],b[j]+b[j+2])-max(a[j],b[j])) for j in range(2)]
             if w*h>.005:
                 issues.append([left,right,"inspect overlap (square inches)",round(w*h,3)])

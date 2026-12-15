@@ -65,12 +65,23 @@ def chart_labels(shape,spans):
     c=shape["chart"]
     if not shape.get("show_values"):
         return [],"no visible values requested"
+    if len(c["series"])>1 and shape.get("box"):
+        from collections import Counter
+        x,y,w,h=[72*v for v in shape["box"]]
+        shown=Counter(value(t) for t,a,b,*_ in spans if x-2<=a<x+w+2 and y-2<=b<y+h+2 and value(t) is not None)
+        needed=Counter(Decimal(str(v)) for _,vs in c["series"] for v in vs if v is not None)
+        missing=[str(v) for v in (needed-shown).elements()]
+        return ([["inspect missing numeric labels",missing]] if missing else []),"multi-series presence only; confirm order and legend"
     if ("COLUMN" not in c["type"] or len(c["series"])!=1 or not c.get("categories") or
             not shape.get("box") or len(set(c["categories"]))!=len(c["categories"])):
         return [],"review nonstandard labels manually"
     x,y,w,h=[72*v for v in shape["box"]]
-    in_box=[(t,a,b) for t,a,b,*_ in spans if x-3<=a<=x+w+3 and y-3<=b<=y+h+3]
     problems=[]
+    # Compare estimated text centers; the start of a long tick label can be far to the left.
+    def center(t,a,size):
+        from flow import measure
+        return a+measure(t)*size*.45
+    in_box=[(t,center(t,a,size),b) for t,a,b,size,*_ in spans if x-3<=a<=x+w+3 and y-3<=b<=y+h+3]
     for label,v in zip(c["categories"],c["series"][0][1],strict=True):
         if v is None:
             continue
@@ -104,7 +115,8 @@ def check(pdf,deck,audit,plan):
                 if flat(eq) and flat(eq) not in flat(text):
                     issues.append([i,s["id"],"inspect rendered equation",eq])
             if s.get("box") and any(t in s.get("placeholder","") for t in ("TITLE","BODY","OBJECT")) and s.get("text","").strip():
-                x,y,bw,bh=[z*72 for z in s["box"]]
+                from flow import bounds
+                x,y,bw,bh=[z*72 for z in bounds(s["box"],s.get("rotation",0))]
                 inside="".join(t for t,a,b,*_ in spans if x-4<=a<=x+bw+4 and y-4<=b<=y+bh+4)
                 if any(flat(line) and flat(line) not in flat(inside) for line in s["text"].splitlines()):
                     issues.append([i,s["id"],"review content outside text frame or line wrap"])
