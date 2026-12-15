@@ -420,8 +420,11 @@ def fresh(template):
 
 
 def make(plan_file,out):
+    from brief import enforce
+    from facts import evaluate
     base=plan_file.parent
     plan=load(plan_file)
+    enforce(plan,base)
     mode=plan["mode"]
     ensure(mode in ("build","edit","transfer"),"invalid mode")
     anchors=evidence(plan,base)
@@ -546,6 +549,10 @@ def make(plan_file,out):
              for f in citations(page,slide)]
     issues.extend([v["slide"],v["object"],"cited value conflicts: "+v["label"]]
                   for v in tracked if v["status"]=="conflict")
+    bindings=[dict(slide=i,**v) for i,(p,s) in enumerate(zip(plan["pages"],actual["pages"]),1)
+              for v in evaluate(p,s)]
+    issues.extend([v["slide"],v["object"],v["reason"],v.get("group","")]
+                  for v in bindings if v["status"]=="conflict")
     previous=stale(initial["pages"],actual["pages"]) if mode=="edit" else []
     for v in previous:
         kept=plan["pages"][v["slide"]-1].get("keep_previous",[])
@@ -565,7 +572,7 @@ def make(plan_file,out):
         sec=round(60*(words/135+chars/230),1)
         pacing.append(dict(slide=n,budget=page["seconds"],approx_speech_seconds=sec,
                            review_timing=sec>page["seconds"] or sec<.55*page["seconds"]))
-    save(out/"evidence-check.json",dict(statements=tracked,figures=plates,pacing=pacing,previous_values=previous,
+    save(out/"evidence-check.json",dict(statements=tracked,bindings=bindings,figures=plates,pacing=pacing,previous_values=previous,
             unresolved=[f for f in tracked if f["status"]!="match"],flags=issues,
             scope="Literal associations and rectangular workbooks only. Check conditions and units manually."))
     save(out/"audit.json",dict(mode=mode,audience=plan["audience"],seconds=plan["seconds"],evidence=anchors,

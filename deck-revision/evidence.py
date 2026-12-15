@@ -23,7 +23,7 @@ def canonical(n,u):
     if u in scales:
         dim,factor=scales[u]
         return n*Decimal(factor),dim
-    if u in {"%","‰","°C","K","s","ms","min","h","Pa","kPa","MPa","Hz","kg","g","mg","µg",
+    if u in {"BLEU","fps","G/s","GFlop/s","%","‰","°C","K","s","ms","min","h","Pa","kPa","MPa","Hz","kg","g","mg","µg",
              "m","mm","nm","µm","km","L","mL","µL","W","A","mA","J","mol","M","mM","Ω"}:
         return n,u
     return None

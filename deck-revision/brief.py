@@ -1,0 +1,120 @@
+"""Read a real case and build an editable skeleton. No inferred scientific answers."""
+import argparse
+from pathlib import Path
+from deck import inventory, load, save, sha, ensure, extract
+
+
+def read_field(order, names, required=True):
+    values=[order[k] for k in names if k in order]
+    ensure(not required or values, "confirm work order field "+names[0])
+    if values:
+        ensure(all(v==values[0] for v in values), "inconsistent "+names[0])
+        return values[0]
+
+
+def parse(order):
+    mode=read_field(order,("mode","task_mode"))
+    ensure(mode in ("build","edit","notes"),"map this mode explicitly before execution")
+    n=read_field(order,("count","slide_count","total_slides"))
+    seconds=read_field(order,("seconds","total_seconds","duration_seconds"))
+    audience=read_field(order,("audience","target_audience"))
+    ensure(type(n)==int and n>0 and type(seconds)==int and seconds>=n,"invalid count or duration")
+    ensure(isinstance(audience,str) and audience.strip(),"missing audience")
+    roles=order.get("roles")
+    if roles is not None:
+        ensure(isinstance(roles,list) and len(roles)==n,"page role count")
+    return mode,n,seconds,audience
+
+
+def shortlist(layouts):
+    rows=[]
+    for layout in layouts:
+        slots=[p for p in layout["slots"] if p.get("box") and
+               not p.get("placeholder","").startswith(("DATE","FOOTER","SLIDE_NUMBER","HEADER"))]
+        titles=[p for p in slots if p.get("placeholder","").startswith(("TITLE ","CENTER_TITLE "))]
+        body=[p for p in slots if p not in titles]
+        rows.append(dict(master=layout["master"],layout=layout["index"],name=layout["name"],
+            title_slots=[p["slot"] for p in titles],body_slots=[p["slot"] for p in body],
+            boxes={str(p["slot"]):p["box"] for p in slots}))
+    return rows
+
+
+def bind(path):
+    return dict(file=str(path.resolve()),sha256=sha(path))
+
+
+def prepare(case_path,order_path,template,out,start=None,material=None,papers=()):
+    case=load(case_path)
+    order=load(order_path)
+    mode,n,seconds,audience=parse(order)
+    ensure(case["case_id"] and case["output_contract"],"read the actual case contract")
+    ensure(order.get("case_id",case["case_id"])==case["case_id"],"wrong work order")
+    ensure((mode=="build")== (start is None),"check starting deck and mode")
+    layouts=shortlist(inventory(template)["layouts"])
+    original=inventory(start) if start else None
+    if original:
+        ensure(len(original["pages"])==n,"starting slide count differs")
+    inputs=dict(case=bind(case_path),order=bind(order_path),template=bind(template))
+    if start: inputs["start"]=bind(start)
+    if material: inputs["material"]=bind(material)
+    for i,path in enumerate(papers,1):
+        inputs[f"paper{i}"]=bind(path)
+    plan=dict(case_id=case["case_id"],mode="build" if mode=="build" else "edit",count=n,
+              seconds=seconds,audience=audience,template=inputs["template"]["file"],
+              pages=[],bound_inputs=inputs)
+    if start: plan["start"]=inputs["start"]["file"]
+    for i in range(n):
+        page=dict(claim="",sources=[],seconds=seconds//n+(i<seconds%n))
+        if order.get("roles"): page["role"]=order["roles"][i]
+        if start:
+            page["edits"]=[]
+        else:
+            choices=[l for l in layouts if l["title_slots"] and len(l["body_slots"])==1]
+            if choices:
+                page.update(master=choices[0]["master"],layout=choices[0]["layout"])
+            page.update(items=[],notes="")
+        plan["pages"].append(page)
+    out.mkdir(parents=True,exist_ok=False)
+    save(out/"plan.json",plan)
+    save(out/"inventory.json",dict(layouts=layouts,pages=original["pages"] if original else [],
+         workorder=order,contract=case["output_contract"],material=load(material) if material else None))
+    for i,path in enumerate(papers,1):
+        save(out/f"paper{i}-pages.json",extract(path))
+    return plan
+
+
+def enforce(plan,base):
+    refs=plan.get("bound_inputs")
+    if refs is None: return
+    for item in refs.values():
+        ensure(sha(base/item["file"])==item["sha256"],"bound input changed: "+Path(item["file"]).name)
+    case=load(base/refs["case"]["file"])
+    order=load(base/refs["order"]["file"])
+    mode,n,seconds,audience=parse(order)
+    ensure((case["case_id"],n,seconds,audience)==tuple(plan[k] for k in ("case_id","count","seconds","audience")),
+           "case, count, duration or audience differs from work order")
+    ensure(plan["mode"]==("edit" if mode=="notes" else mode),"changed task mode")
+    for key in ("template","start"):
+        if key in refs:
+            ensure((base/plan[key]).resolve()==(base/refs[key]["file"]).resolve(),"changed "+key)
+    for i,page in enumerate(plan["pages"],1):
+        if order.get("roles"):
+            ensure(page.get("role")==order["roles"][i-1],"wrong page role")
+        edits=page.get("edits",[])
+        if mode=="notes" or order.get("notes_only") is True:
+            ensure(not edits,"notes-only mode forbids visual edits")
+        if mode!="build" and "notes" in page and "notes_pages" in order:
+            ensure(i in order["notes_pages"],"notes outside authorized pages")
+        if mode!="build" and "allowed_objects" in order:
+            allowed=order["allowed_objects"].get(str(i),[])
+            ensure(all(op["id"] in allowed for op in edits),"object outside authorized range")
+
+
+if __name__=="__main__":
+    parser=argparse.ArgumentParser(description=__doc__)
+    for name in ("case","order","template","out"): parser.add_argument(name,type=Path)
+    for name in ("start","material"): parser.add_argument("--"+name,type=Path)
+    parser.add_argument("--paper",type=Path,action="append",default=[])
+    a=parser.parse_args()
+    p=prepare(a.case,a.order,a.template,a.out,a.start,a.material,a.paper)
+    print(p["mode"],p["count"],p["seconds"],"inspect inventory and complete plan.json before make")

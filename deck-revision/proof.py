@@ -62,6 +62,8 @@ def render(folder):
 def inspect(plan,folder,base=None):
     audit=load(folder/"audit.json")
     if base is not None:
+        from brief import enforce
+        enforce(plan,base)
         ensure(sha(base/plan["template"])==audit["template_sha256"],"template changed since generation")
         if audit["input_sha256"]:
             ensure(sha(base/plan["start"])==audit["input_sha256"],"starting deck changed")
@@ -107,16 +109,22 @@ def inspect(plan,folder,base=None):
         mapping.append(dict(slide=i,claim=p["claim"],sources=p["sources"],seconds=p["seconds"],
                             layout=slide["layout"],changes=audit["changes"][i-1],notes=slide["notes"],
                             visible_anchors=expected,rendered_characters=len(text)))
+        for field in ("role","measures","differences"):
+            if field in p: mapping[-1][field]=p[field]
     draft=dict(case_id=plan["case_id"],status="partial",editable_source=source.name,export_artifact=pdf.name,
                content_map=mapping,compliance_checks=dict(pages=len(pages),pptx_sha256=sha(source),pdf_sha256=sha(pdf),
                duration_seconds=sum(p["seconds"] for p in plan["pages"]),manual_visual_review="pending"),
                exceptions=problems)
     review=load(folder/"evidence-check.json")
+    draft["compliance_checks"].update(bound_workorder="bound_inputs" in plan,measurements=review.get("bindings",[]),
+        figures=review.get("figures",[]),source_digests=[dict(slide=x["slide"],sha256=x["sha256"])
+                                                         for x in audit["evidence"]])
     draft["compliance_checks"].update(semantic_review=review["unresolved"],pacing=review["pacing"],
                                      previous_values=review["previous_values"],plan_hash=audit["plan_hash"],
                                      start_sha256=audit["input_sha256"],template_sha256=audit["template_sha256"],
                                      mode=plan["mode"],audience=plan["audience"])
     save(folder/"result-draft.json",draft)
+    save(folder/"review-queue.json",[v for v in review.get("bindings",[]) if v["status"]!="match"])
     return draft
 
 

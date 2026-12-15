@@ -1,6 +1,36 @@
 # 操作示例
 
-Python 3.10+，python-pptx 1.0.2、Pillow、lxml、openpyxl 3.1、pypdf 或 PyMuPDF。PDF 核查使用 Poppler 的 pdftotext、pdftoppm。优先使用实际环境已安装的工具，不依赖联网。以下为本地示意，路径与字段必须按本次合同替换。
+Python 3.10+，python-pptx 1.0.2、Pillow、lxml、openpyxl 3.1、pypdf 或 PyMuPDF。PDF 核查使用 Poppler 的 pdftotext、pdftoppm。以下命令在同一个 shell 中运行，路径与字段按本次合同替换。先查依赖，优先使用环境中已有工具。
+
+```sh
+cd /app/work
+S=/skills/weekly-skill
+PY=$(command -v python3 || command -v python) || exit 1
+"$PY" -B -c 'import sys,pptx,PIL,lxml,openpyxl,importlib.util as u; assert sys.version_info >= (3,10) and (u.find_spec("pypdf") or u.find_spec("pymupdf"))'
+command -v soffice || command -v libreoffice
+command -v pdftotext
+command -v pdftoppm
+```
+
+## 从真实工单开始
+
+先确认真实文件位置和用户允许修改的范围，以下以新建为例。编辑时再加 --start 指向真实起始稿。论文可重复传 --paper。所有相对证据路径按计划文件所在目录解释。
+
+~~~sh
+"$PY" -B "$S/brief.py" /input/case.json /input/artifacts/slide-workorder.json /input/artifacts/target-template.pptx job --material /input/material.json --paper /input/paper.pdf
+~~~
+
+检查 job/inventory.json 的工单、原始输出约定、材料、版式槽和原稿对象，以及 job/paper1-pages.json 的物理页文本。回看图表原页。补全 job/plan.json 中的空白主张、引文、讲稿、各页时长、版式与内容。默认均分时间只供起步。不要改动 bound_inputs。
+
+入口识别 mode（build、edit 或 notes）、count 或 slide_count、seconds 或 duration_seconds、audience 或 target_audience。可选 roles 按页给出，notes_pages 使用从 1 起的页码，allowed_objects 按页码字符串指定可改对象 ID 数组。notes 模式禁止画面编辑。没有结构化授权时仍要遵守原始自然语言约束。工单为其他格式时先在工作区显式转换，保留原件及映射，切勿虚构字段值。亦可按下文直接手写计划。
+
+宽屏模板有纯标题版式且正文区域允许自由排版时，可为每页填 story，使用下列命令把它展开为原生对象。story 需有 title、cite，可提供 steps（2 至 4 个「小标题、解释」二元数组），或 visual（下文的图片、表格、图表对象）、label、message、detail。可用 use_layout 指定实际母版与版式编号的二元数组。锁定模板、复杂页脚和窄画布应使用实际槽位及显式 items。原稿编辑不经过 compose。
+
+~~~sh
+"$PY" -B "$S/compose.py" job/plan.json job/expanded.json
+~~~
+
+下面所有 plan.json 须指向实际执行的计划文件，例如 job/expanded.json。make、proof、finish 和 verify_result 使用同一份计划。已有 PDF 仍需核对导出时间、页码与稿件版本。
 
 ## 从模板新建
 
@@ -11,11 +41,9 @@ Python 3.10+，python-pptx 1.0.2、Pillow、lxml、openpyxl 3.1、pypdf 或 PyMu
 ```
 
 ```sh
-cd /app/work
-S=/skills/weekly-skill
-python -B "$S/deck.py" inspect /input/artifacts/target-template.pptx layouts.json
-python -B "$S/deck.py" make plan.json run1
-python -B "$S/proof.py" plan.json run1 --export
+"$PY" -B "$S/deck.py" inspect /input/artifacts/target-template.pptx layouts.json
+"$PY" -B "$S/deck.py" make plan.json run1
+"$PY" -B "$S/proof.py" plan.json run1 --export
 pdftoppm -scale-to 1300 -png run1/presentation.pdf run1/page
 ```
 
@@ -35,20 +63,33 @@ pdftoppm -scale-to 1300 -png run1/presentation.pdf run1/page
 - 严格核实原文条件。previous_values 是待核线索。确属历史值时，在对应计划页的 keep_previous 数组中填入提示中的 object、old、excerpt 和实际保留理由 reason。此操作不免除独立的证据冲突核对。复合单位超出支持范围时须人工换算。
 
 ```sh
-python -B "$S/deck.py" inspect /input/artifacts/starting-deck.pptx start.json
-python -B "$S/deck.py" make plan.json run2
-python -B "$S/proof.py" plan.json run2 --export --before before.pdf
+"$PY" -B "$S/deck.py" inspect /input/artifacts/starting-deck.pptx start.json
+"$PY" -B "$S/deck.py" make plan.json run2
+"$PY" -B "$S/proof.py" plan.json run2 --export --before before.pdf
 ```
 
 before.pdf 须由实际起始稿用同一渲染器导出。检查 differences.json 中 unexpected、unobserved、no_visible_delta、outside_target_pixels 以及备注。自定义数字格式、轴刻度同值、字体变化或隐藏页可能需要人工复核。重新导出时不要复用旧目录。
 
+## 关键数字与推导
+
+每页可填 measures 数组。每条如 {"source":0,"group":"K","value":"58","unit":"mV","metric":"Voltage","condition":"同一光照"}。source 是本页 sources 中从 0 开始的索引。原文使用不同组名时另写 source_group。短引应含行名和原始读数。必须查看原表头、列、量纲与条件，程序只能验证片段内出现过这些内容。图表系列名与 metric 对齐。表格默认首列为组名，单位写在数值后或表头括号中。多指标可在 table_map 中按对象 ID 指定 group 列号和 metrics 列号到指标名的映射，均从 0 起。
+
+两组同单位同条件的读数都已绑定时，可填 differences 数组。例如 {"left":"K","right":"J","metric":"Voltage","condition":"同一光照","unit":"mV","value":"10","show_in":["claim","notes"]}。程序检查左减右的有符号差值，show_in 还可列文本对象 ID 字符串。大小方向、历史口径、因果推断和显著性需结合原文核对。核实 review-queue.json 中的具体句子，将结论和保留理由写入逐页复核记录。不要批量确认未知项。
+
 ## 最终核查
 
-核对 audit.json、package-check.json、evidence-check.json 及真实逐页预览。确认组别、单位、讲稿、时间、来源、条件及局限。公开七字段合同可用下列命令，run1 可换成 run2。输出目录必须是空目录。未提供复核记录时仅交付 partial。若已有阶段稿，先在工作区做版本备份，再更新交付目录。
+核对 audit.json、package-check.json、evidence-check.json 及真实逐页预览。确认组别、单位、讲稿、时间、来源、条件及局限。若合同允许公开七字段及 partial、completed 两种状态，run1 可换成 run2。首次输出使用空目录，先交付 partial，再回读。
 
 ```sh
-python -B "$S/finish.py" /input/case.json run1 /app/output --review review.json
-python -B "$S/verify_result.py" /input/case.json /app/output
+"$PY" -B "$S/finish.py" /input/case.json run1 /app/output --plan plan.json
+"$PY" -B "$S/verify_result.py" /input/case.json /app/output --plan plan.json
+```
+
+查看实际文件并写好 review.json 后再执行下列命令。同一草稿和同一套文件可在原目录升级为 completed。复核失败时保留 partial，检查错误后再处理。若文件已变化，先在工作区完整备份已有交付，换全新目录验证，避免覆盖旧成果。
+
+```sh
+"$PY" -B "$S/finish.py" /input/case.json run1 /app/output --plan plan.json --review review.json
+"$PY" -B "$S/verify_result.py" /input/case.json /app/output --plan plan.json
 ```
 
 review.json 须基于实际复核编写。draft_sha256 为当前 result-draft.json 的 SHA-256。pages 数组按顺序给出每页 slide（从 1 起）、visual（所见版面）、source_check（已核事实和限制）、preservation（改动与保留）。有未解决异常不得标记完成。finish 只适用于上述字段和状态约定。若当次字段、交付路径或状态不同，请按真实合同生成索引。verify_result 只做基础检查，不能证明科学结论。

@@ -30,7 +30,45 @@ def load(p):
                       parse_constant=finite,parse_float=finite)
 
 
-def check(case_file,root):
+def reconcile(data,case_file,root,plan_file=None):
+    """Compare the actual native notes and, if supplied, frozen inputs to the public result."""
+    from deck import inventory, norm, evidence, ensure, sha
+    from brief import enforce
+    from facts import evaluate
+    native=inventory(root/data["editable_source"])
+    mapping=data["content_map"]
+    meta=data["compliance_checks"]
+    ensure(isinstance(mapping,list) and len(mapping)==len(native["pages"]),"page mapping mismatch")
+    ensure(all(type(p.get("seconds"))==int and p["seconds"]>0 for p in mapping),"invalid slide duration")
+    ensure(sum(p["seconds"] for p in mapping)==meta["duration_seconds"],"duration mismatch")
+    for page,slide in zip(mapping,native["pages"]):
+        ensure(page["notes"]==slide["notes"],"native notes mismatch on page "+str(slide["page"]))
+        ensure(page["layout"]==slide["layout"],"layout mismatch")
+    if plan_file is None: return
+    plan=load(plan_file)
+    base=plan_file.parent
+    enforce(plan,base)
+    if "bound_inputs" in plan:
+        ensure(sha(case_file)==plan["bound_inputs"]["case"]["sha256"],"case contract changed")
+    ensure(meta["plan_hash"]==hashlib.sha256(json.dumps(plan,sort_keys=True).encode()).hexdigest(),
+           "result not based on this plan")
+    ensure((data["case_id"],len(mapping),meta["duration_seconds"],meta["audience"],meta["mode"])==
+           tuple(plan[k] for k in ("case_id","count","seconds","audience","mode")),"job mismatch")
+    current=evidence(plan,base)
+    ensure(meta["source_digests"]==[dict(slide=x["slide"],sha256=x["sha256"]) for x in current],
+           "original source changed")
+    ensure(sha(base/plan["template"])==meta["template_sha256"],"template changed")
+    if "start" in plan:
+        ensure(sha(base/plan["start"])==meta["start_sha256"],"starting deck changed")
+    for i,(p,record,slide) in enumerate(zip(plan["pages"],mapping,native["pages"]),1):
+        for field in ("claim","seconds","sources","role","measures","differences"):
+            ensure(p.get(field)==record.get(field),f"plan mismatch on page {i}: {field}")
+        if "notes" in p: ensure(p["notes"]==slide["notes"],"notes disagree with plan")
+        if data["status"]=="completed":
+            ensure(not any(v["status"]=="conflict" for v in evaluate(p,slide)),f"measurement conflict on {i}")
+
+
+def check(case_file,root,plan_file=None):
     case=load(case_file)
     result=load(root/"result.json")
     if not isinstance(result,dict) or result.get("case_id")!=case["case_id"]:
@@ -68,9 +106,10 @@ def check(case_file,root):
                 try:
                     import pymupdf
                 except ImportError:
-                    notes.append(key+" verify PDF pages with available renderer")
+                    errors.append(key+" cannot check page count, install pypdf or PyMuPDF")
                 else:
                     with pymupdf.open(p) as doc:
+                        counts[key]=len(doc)
                         if not len(doc) or doc.needs_pass:
                             errors.append("inaccessible PDF "+key)
             else:
@@ -198,9 +237,12 @@ def check(case_file,root):
     public=set(("case_id","status","editable_source","export_artifact","content_map","compliance_checks","exceptions"))
     if case["output_contract"] and isinstance(case["output_contract"],list) and all(
             isinstance(k,str) for k in case["output_contract"]) and set(case["output_contract"])==public:
-        for key in ("case_id","status","compliance_checks"):
-            if not result.get(key):
-                errors.append("missing details "+key)
+        if not isinstance(result.get("compliance_checks"),dict) or not result["compliance_checks"]:
+            errors.append("missing compliance checks")
+        if not case.get("case_id") or not isinstance(result.get("status"),str) or not result["status"].strip():
+            errors.append("invalid case_id or status for seven-field delivery")
+        if result.get("status")=="completed" and result.get("exceptions"):
+            errors.append("unresolved exceptions in completed result")
         if not isinstance(result.get("exceptions"),list):
             errors.append("exceptions must be a list for this interface")
     if n and counts.get("export_artifact",n)!=n:
@@ -223,6 +265,10 @@ def check(case_file,root):
                 errors.append("stale "+field)
     if errors:
         raise ValueError(" | ".join(errors))
+    if isinstance(checks,dict) and "plan_hash" in checks and "duration_seconds" in checks:
+        reconcile(result,case_file,root,plan_file)
+    elif plan_file is not None:
+        raise ValueError("plan verification requires a generated proof index")
     return {"case_id":case["case_id"],"basic_checks":True,"manual_review":notes,"sha256":fingerprints}
 
 
@@ -230,5 +276,6 @@ if __name__=="__main__":
     p=argparse.ArgumentParser()
     p.add_argument("case",type=Path)
     p.add_argument("root",type=Path)
+    p.add_argument("--plan",type=Path,help="also reread the source material and frozen work order")
     a=p.parse_args()
-    print(json.dumps(check(a.case,a.root),ensure_ascii=False))
+    print(json.dumps(check(a.case,a.root,a.plan),ensure_ascii=False))
