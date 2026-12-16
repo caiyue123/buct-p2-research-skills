@@ -502,7 +502,8 @@ def make(plan_file,out):
                 if item["kind"]!="paper_figure":continue
                 target=next(v for v in slide["shapes"] if v["id"]==change["id"])
                 ensure(target["image"]==change["image"] and not any(target["crop"]),"changed image or additional crop")
-                ensure(any(a["file"]==item["file"] and a["page"]==item["page"] for a in p["sources"]),"figure page not cited")
+                ensure(any((base/a["file"]).resolve()==(base/item["file"]).resolve() and a["page"]==item["page"]
+                           for a in p["sources"]),"figure page not cited")
                 plates.append(dict(slide=i+1,id=change["id"],claim=p["claim"],source_sha256=sha(base/item["file"]),
                     picture_sha256=target["image"],frame=target["box"],figure=item))
         if "layout" in p:
@@ -550,7 +551,7 @@ def make(plan_file,out):
     issues.extend([v["slide"],v["object"],"cited value conflicts: "+v["label"]]
                   for v in tracked if v["status"]=="conflict")
     bindings=[dict(slide=i,**v) for i,(p,s) in enumerate(zip(plan["pages"],actual["pages"]),1)
-              for v in evaluate(p,s)]
+             for v in evaluate(p,s,base=base)]
     issues.extend([v["slide"],v["object"],v["reason"],v.get("group","")]
                   for v in bindings if v["status"]=="conflict")
     previous=stale(initial["pages"],actual["pages"]) if mode=="edit" else []
@@ -574,7 +575,7 @@ def make(plan_file,out):
                            review_timing=sec>page["seconds"] or sec<.55*page["seconds"]))
     save(out/"evidence-check.json",dict(statements=tracked,bindings=bindings,figures=plates,pacing=pacing,previous_values=previous,
             unresolved=[f for f in tracked if f["status"]!="match"],flags=issues,
-            scope="Literal associations and rectangular workbooks only. Check conditions and units manually."))
+            scope="Single-plot category references. Check uncertain PDF cells, conditions, units and formula dependencies."))
     save(out/"audit.json",dict(mode=mode,audience=plan["audience"],seconds=plan["seconds"],evidence=anchors,
                                plan_hash=hashlib.sha256(json.dumps(plan,sort_keys=True).encode()).hexdigest(),
                                template_sha256=sha(template),input_sha256=sha(source) if source else None,

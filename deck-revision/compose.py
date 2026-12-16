@@ -9,12 +9,31 @@ def expand(plan,base):
     ensure(plan["mode"]=="build","keep original objects for edit jobs")
     enforce(plan,base)
     spec=inventory(base/plan["template"])
-    layouts=shortlist(spec["layouts"])
+    layouts=shortlist(spec["layouts"],spec["size"])
     w,h=spec["size"]
     for i,page in enumerate(plan["pages"],1):
         if "story" not in page: continue
         s=page.pop("story")
-        options=[x for x in layouts if x["title_slots"] and not x["body_slots"]]
+        if "panels" in s:
+            ref=s.get("use_layout",[page.get("master",0),page.get("layout")])
+            opt=next((x for x in layouts if [x["master"],x["layout"]]==ref),None)
+            ensure(opt and opt["title_slots"] and not opt["subtitle_slots"],"choose content layout")
+            ensure(not opt["caution"],"template slots overlap or exceed canvas, inspect and place items explicitly")
+            slots=sorted(opt["body_slots"],key=lambda n:(opt["boxes"][str(n)][0],opt["boxes"][str(n)][1]))
+            ensure(len(s["panels"])==len(slots)>0,"supply one panel per actual content slot")
+            page.update(master=ref[0],layout=ref[1])
+            items=[dict(kind="text",slot=opt["title_slots"][0],text=s["title"])]
+            if "title_pt" in s:items[0]["pt"]=s["title_pt"]
+            for slot,part in zip(slots,s["panels"]):
+                item=dict(part) if isinstance(part,dict) else dict(kind="text",text=part)
+                ensure("box" not in item and "slot" not in item,"panels use actual slots")
+                ensure(opt["kinds"][str(slot)] in ("OBJECT","BODY") or
+                       (opt["kinds"][str(slot)],item["kind"]) in (("PICTURE","image"),("PICTURE","paper_figure"),("TABLE","table"),("CHART","chart")),
+                       "check typed placeholder before use")
+                items.append(dict(item,slot=slot))
+            page["items"]=items
+            continue
+        options=[x for x in layouts if x["title_slots"] and not x["body_slots"] and not x["subtitle_slots"]]
         if "use_layout" in s:
             options=[x for x in options if [x["master"],x["layout"]]==s["use_layout"]]
         ensure(options,"choose an actual layout and explicit items for this template")

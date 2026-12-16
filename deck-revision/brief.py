@@ -16,7 +16,12 @@ def parse(order):
     mode=read_field(order,("mode","task_mode"))
     ensure(mode in ("build","edit","notes"),"map this mode explicitly before execution")
     n=read_field(order,("count","slide_count","total_slides"))
-    seconds=read_field(order,("seconds","total_seconds","duration_seconds"))
+    seconds=read_field(order,("seconds","total_seconds","duration_seconds"),False)
+    if "duration_minutes" in order:
+        minutes=order["duration_minutes"]
+        ensure(type(minutes) in (int,float) and minutes>0 and int(minutes*60)==minutes*60,"confirm duration")
+        ensure(seconds is None or seconds==minutes*60,"inconsistent duration units")
+        seconds=int(minutes*60)
     audience=read_field(order,("audience","target_audience"))
     ensure(type(n)==int and n>0 and type(seconds)==int and seconds>=n,"invalid count or duration")
     ensure(isinstance(audience,str) and audience.strip(),"missing audience")
@@ -26,17 +31,45 @@ def parse(order):
     return mode,n,seconds,audience
 
 
-def shortlist(layouts):
+def shortlist(layouts,size=None):
     rows=[]
     for layout in layouts:
         slots=[p for p in layout["slots"] if p.get("box") and
                not p.get("placeholder","").startswith(("DATE","FOOTER","SLIDE_NUMBER","HEADER"))]
         titles=[p for p in slots if p.get("placeholder","").startswith(("TITLE ","CENTER_TITLE "))]
-        body=[p for p in slots if p not in titles]
-        rows.append(dict(master=layout["master"],layout=layout["index"],name=layout["name"],
+        subtitles=[p for p in slots if p.get("placeholder","").startswith("SUBTITLE ")]
+        body=[p for p in slots if p not in titles and p not in subtitles]
+        caution=[]
+        for i,a in enumerate(slots):
+            x,y,w,h=a["box"]
+            if size and (x<-.015 or y<-.015 or x+w>size[0]+.015 or y+h>size[1]+.015):
+                caution.append(["bounds",a["slot"]])
+            for b in slots[:i]:
+                l,t,u,v=b["box"]
+                inter=max(0,min(x+w,l+u)-max(x,l))*max(0,min(y+h,t+v)-max(y,t))
+                if inter>.01 and inter>.08*min(w*h,u*v):caution.append(["overlap",b["slot"],a["slot"]])
+        rows.append(dict(master=layout["master"],layout=layout["index"],name=layout["name"],caution=caution,
             title_slots=[p["slot"] for p in titles],body_slots=[p["slot"] for p in body],
+            subtitle_slots=[p["slot"] for p in subtitles],
+            kinds={str(p["slot"]):p.get("placeholder","").split(" ")[0] for p in slots},
             boxes={str(p["slot"]):p["box"] for p in slots}))
     return rows
+
+
+def choose(layouts,role="",required=None):
+    if required is not None:
+        found=[a for a in layouts if required in (a["name"],[a["master"],a["layout"]])]
+        ensure(len(found)==1,"confirm layout name or [master,layout]")
+        return found[0]
+    candidates=[a for a in layouts if a["title_slots"] and a["body_slots"] and not a["subtitle_slots"] and not a["caution"]]
+    if not candidates:return None
+    dual=any(s in role.lower() for s in ("比较","对照","对比","compare","comparison","versus"))
+    def score(layout):
+        slots=layout["body_slots"]
+        boxes=[layout["boxes"][str(s)] for s in slots]
+        regular=all(layout["kinds"][str(s)] in ("BODY","OBJECT") for s in slots)
+        return (regular,len(slots)==(2 if dual else 1),min(w*h for x,y,w,h in boxes))
+    return max(candidates,key=score)
 
 
 def bind(path):
@@ -50,7 +83,8 @@ def prepare(case_path,order_path,template,out,start=None,material=None,papers=()
     ensure(case["case_id"] and case["output_contract"],"read the actual case contract")
     ensure(order.get("case_id",case["case_id"])==case["case_id"],"wrong work order")
     ensure((mode=="build")== (start is None),"check starting deck and mode")
-    layouts=shortlist(inventory(template)["layouts"])
+    template_info=inventory(template)
+    layouts=shortlist(template_info["layouts"],template_info["size"])
     original=inventory(start) if start else None
     if original:
         ensure(len(original["pages"])==n,"starting slide count differs")
@@ -69,14 +103,14 @@ def prepare(case_path,order_path,template,out,start=None,material=None,papers=()
         if start:
             page["edits"]=[]
         else:
-            choices=[l for l in layouts if l["title_slots"] and len(l["body_slots"])==1]
-            if choices:
-                page.update(master=choices[0]["master"],layout=choices[0]["layout"])
+            choice=choose(layouts,str(page.get("role","")),order.get("required_layout"))
+            if choice:
+                page.update(master=choice["master"],layout=choice["layout"])
             page.update(items=[],notes="")
         plan["pages"].append(page)
     out.mkdir(parents=True,exist_ok=False)
     save(out/"plan.json",plan)
-    save(out/"inventory.json",dict(layouts=layouts,pages=original["pages"] if original else [],
+    save(out/"inventory.json",dict(size=template_info["size"],layouts=layouts,pages=original["pages"] if original else [],
          workorder=order,contract=case["output_contract"],material=load(material) if material else None))
     for i,path in enumerate(papers,1):
         save(out/f"paper{i}-pages.json",extract(path))
@@ -98,6 +132,10 @@ def enforce(plan,base):
         if key in refs:
             ensure((base/plan[key]).resolve()==(base/refs[key]["file"]).resolve(),"changed "+key)
     for i,page in enumerate(plan["pages"],1):
+        if mode=="build" and "required_layout" in order:
+            if i==1:
+                lock=choose(shortlist(inventory(base/refs["template"]["file"])["layouts"]),required=order["required_layout"])
+            ensure([page.get("master",0),page.get("layout")]==[lock["master"],lock["layout"]],"wrong required layout")
         if order.get("roles"):
             ensure(page.get("role")==order["roles"][i-1],"wrong page role")
         edits=page.get("edits",[])

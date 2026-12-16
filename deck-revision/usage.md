@@ -1,5 +1,18 @@
 # 操作示例
 
+## 源表核对与复用
+
+在 /app/work 执行 flow.py 的 init、draft、finish。默认目录可用 --input、--job、--run、--output 指定。需 Python 3.10+、python-pptx、openpyxl、Pillow、lxml、pypdf 或 PyMuPDF、LibreOffice、Poppler 和相应字体。检查原始工单后才使用生成的计划，保留所有原始输入。工单允许时用 duration_minutes 指定可换为整数秒的时长，用 required_layout 指定唯一的版式名称或 [母版,版式]。
+
+遇到同一行多个指标，先看原表，再用 `python3 /skills/weekly-skill/anchors.py paper.pdf 6 --box 50 80 530 260` 按 PDF 物理页、左上起算的点坐标列出表区文字与坐标。追加 `--row B --column Test --metric Load --unit N` 试取独立单元格。若存在跨行组名，再用 --subrow 指定同组中的目标条件。以实际文字替换示例。只适用于文本可提取、行列清晰、子表头注明单位或数据格紧跟完整单位的常规数值表。不可唯一定位时回看原图，记录人工依据，不得把待核当成已验证。
+
+在实际页计划中加 table_anchor，例如 `{"box":[50,80,530,260],"column":"Test","peers":["Test","Control"]}`。与下文的 measures 同时用，measure.anchor 可指定单条的 box、column、subrow、row、metric 等。aliases 可列正文或讲稿使用的同义组名。程序从 PDF 独立取数，并将比较对象、方向和同层条件与已声明的 differences.show_in 对照。必须核实表区、指标、条件和单位本身选得正确。原表不适配或没有表格时，不要伪造锚点，保留精确引文和人工判断。
+
+同一个值多处使用时，可在计划根部加 values 字典，键为英文字母开头的标识，条目按顺序提供 value、unit、condition、metric，可带 group。差值条目用 subtract 数组指定两个同条件同单位的键，计算前者减去后者。正文、claim、讲稿、表格、图表数值、edits.new 中使用 {{键名}} 引用，按目标写出单位。每页 measures 可用 {"source":0,"ref":"键名"}，差值 differences 同样可用 ref 并显式写 left、right、show_in。原文引文不展开变量。看不到的原字形会保留替代字符，单元格含不可辨字符时必须回看原文。单点图表 point 表示 [系列序号,类目序号]。多点编辑用后文的完整 chart 写法。
+
+同稿补复核可直接 finish。修订内容后若候选稿存到 run2/candidate，确认复核完毕再把旧输出完整备份到工作区，确认旧文件归属后按工单交付新稿。用相同的 job/run2.resolved.json 和 verify_result.py 回读。检查 compliance_checks.sources_index 的原件名、物理页及摘要，迁移时按摘要找回原件。
+
+
 Python 3.10+，python-pptx 1.0.2、Pillow、lxml、openpyxl 3.1、pypdf 或 PyMuPDF。PDF 核查使用 Poppler 的 pdftotext、pdftoppm。以下命令在同一个 shell 中运行，路径与字段按本次合同替换。先查依赖，优先使用环境中已有工具。
 
 ```sh

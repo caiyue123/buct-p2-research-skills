@@ -61,11 +61,11 @@ def reconcile(data,case_file,root,plan_file=None):
     if "start" in plan:
         ensure(sha(base/plan["start"])==meta["start_sha256"],"starting deck changed")
     for i,(p,record,slide) in enumerate(zip(plan["pages"],mapping,native["pages"]),1):
-        for field in ("claim","seconds","sources","role","measures","differences"):
+        for field in ("claim","seconds","sources","role","measures","differences","table_anchor"):
             ensure(p.get(field)==record.get(field),f"plan mismatch on page {i}: {field}")
         if "notes" in p: ensure(p["notes"]==slide["notes"],"notes disagree with plan")
         if data["status"]=="completed":
-            ensure(not any(v["status"]=="conflict" for v in evaluate(p,slide)),f"measurement conflict on {i}")
+            ensure(not any(v["status"]=="conflict" for v in evaluate(p,slide,base=base)),f"measurement conflict on {i}")
 
 
 def check(case_file,root,plan_file=None):

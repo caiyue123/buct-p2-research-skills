@@ -15,7 +15,8 @@ def pdf_words(pdf):
         return None
     try:
         data=subprocess.run(["pdftotext","-bbox",str(pdf),"-"],capture_output=True,timeout=50,check=True)
-        return ET.fromstring(data.stdout).findall(".//{*}page")
+        from anchors import bbox_xml
+        return bbox_xml(data.stdout).findall(".//{*}page")
     except (ET.ParseError,subprocess.SubprocessError,OSError):
         return None
 
@@ -109,7 +110,7 @@ def inspect(plan,folder,base=None):
         mapping.append(dict(slide=i,claim=p["claim"],sources=p["sources"],seconds=p["seconds"],
                             layout=slide["layout"],changes=audit["changes"][i-1],notes=slide["notes"],
                             visible_anchors=expected,rendered_characters=len(text)))
-        for field in ("role","measures","differences"):
+        for field in ("role","measures","differences","table_anchor"):
             if field in p: mapping[-1][field]=p[field]
     draft=dict(case_id=plan["case_id"],status="partial",editable_source=source.name,export_artifact=pdf.name,
                content_map=mapping,compliance_checks=dict(pages=len(pages),pptx_sha256=sha(source),pdf_sha256=sha(pdf),
@@ -123,8 +124,15 @@ def inspect(plan,folder,base=None):
                                      previous_values=review["previous_values"],plan_hash=audit["plan_hash"],
                                      start_sha256=audit["input_sha256"],template_sha256=audit["template_sha256"],
                                      mode=plan["mode"],audience=plan["audience"])
+    draft["compliance_checks"]["sources_index"]=[
+        dict(slide=x["slide"],name=Path(x["locator"]["file"]).name,page=x["locator"]["page"],sha256=x["sha256"])
+        for x in audit["evidence"]]
+    queue=[]
+    for v in review.get("bindings",[])+review["unresolved"]:
+        if v["status"]=="match":continue
+        if v not in queue:queue.append(v)
     save(folder/"result-draft.json",draft)
-    save(folder/"review-queue.json",[v for v in review.get("bindings",[]) if v["status"]!="match"])
+    save(folder/"review-queue.json",queue)
     return draft
 
 

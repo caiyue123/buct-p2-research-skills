@@ -1,6 +1,5 @@
 """Conservative checks for cited facts and revised values. Never rewrite a historical record."""
 import re
-import io
 from decimal import Decimal
 from collections import defaultdict
 
@@ -138,28 +137,20 @@ def stale(initial,slides):
                  for f in findings}.values())
 
 def workbook_review(presentation):
-    """Check a simple category chart against the embedded native workbook, not just the cache."""
+    """Reopen the native workbook at each chart's own references, including grouped charts."""
+    from revision import chart_bindings
+    def charts(shapes):
+        for shape in shapes:
+            if shape.has_chart:
+                yield shape
+            elif hasattr(shape,"shapes"):
+                yield from charts(shape.shapes)
     issues=[]
     for i,slide in enumerate(presentation.slides,1):
-        for shape in slide.shapes:
-            if not shape.has_chart:
-                continue
+        for shape in charts(slide.shapes):
             try:
-                from openpyxl import load_workbook
-                chart=shape.chart
-                blob=chart.part.chart_workbook.xlsx_part.blob
-                wb=load_workbook(io.BytesIO(blob),read_only=True,data_only=True)
-                try:
-                    ws=wb.worksheets[0]
-                    cats=[str(c.label) for c in chart.plots[0].categories]
-                    # Only a rectangular first-sheet table can be checked this way.
-                    rows=list(ws.iter_rows(max_row=len(cats)+1,max_col=len(chart.series)+1,values_only=True))
-                    if ([str(v[0]) for v in rows[1:]]!=cats or len(rows)!=len(cats)+1 or
-                        any(str(rows[0][j])!=str(t.name) or list(t.values)!=[v[j] for v in rows[1:]]
-                            for j,t in enumerate(chart.series,1))):
-                        issues.append([i,shape.shape_id,"review workbook layout, labels or values"])
-                finally:
-                    wb.close()
+                chart_bindings(shape.chart)
             except Exception as exc:
-                issues.append([i,shape.shape_id,"workbook check unavailable: "+type(exc).__name__])
+                details=str(exc)[:180] if isinstance(exc,ValueError) else type(exc).__name__
+                issues.append([i,shape.shape_id,"review workbook: "+details])
     return issues
