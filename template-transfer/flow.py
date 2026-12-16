@@ -18,9 +18,12 @@ def measure(s):
     return sum(1.0 if unicodedata.east_asian_width(c) in ('W','F') else .30 if c in " .,:ilI'" else .64 for c in s)
 
 def title_size(s,rect):
-    width=max(measure(l) for l in s.split('\n'))
-    ideal=min(31,math.floor((rect[2]-.23)*72/max(1,width)/1.04))
-    return ideal if ideal>=23 else 24
+    lines=s.splitlines() or [""]
+    width=max(1,max(map(measure,lines)))
+    # Leave room for CJK fallbacks, bold type and end-of-line punctuation.
+    horizontal=(rect[2]-.23)*72/width/1.12
+    vertical=(rect[3]-.05)*72/(1.25*len(lines))
+    return max(16,math.floor(min(31,horizontal,vertical)))
 
 def body_area(page,layout,head,size,protected):
     w,h=size
@@ -38,14 +41,14 @@ def reflow(page,source,template):
     heads=[s for s in shapes if (s['id']==page['title_id'] if 'title_id' in page else role(s) in TITLE)]
     if len(heads)>1 or ('title_id' in page and not heads):raise ValueError("ambiguous title")
     body=[s for s in shapes if s not in heads]
-    if not body or any(not s['box'] or min(s['box'][2:])<=0 for s in body):raise ValueError("check source bounds")
+    if not shapes or any(not s['box'] or min(s['box'][2:])<=0 for s in body):raise ValueError("check source bounds")
     sizes=template['size']
     best=None
     for l in template['layouts']:
         if l['index']!=page.get('layout',l['index']) or l['master']!=page.get('master',l['master']):continue
         titles=[t for t in l['slots'] if role(t) in TITLE and t['box']]
-        if heads and not titles:continue
-        title=titles[0] if heads else None
+        title=titles[0] if heads and titles else None
+        if heads and not title and page.get("slots_only"):continue
         rect=title['box'] if title else None
         zones=page.get('keep_clear',[])+l.get('protected',[])
         try:area=body_area(page,l,rect,sizes,zones)
@@ -53,13 +56,27 @@ def reflow(page,source,template):
         if title and (rect[1]+rect[3]>sizes[1]*.40 or rect[3]<.45):continue
         extra=sum(role(t) in ('BODY','OBJECT','SUBTITLE','PICTURE','CHART','TABLE') for t in l['slots'])
         if not heads and titles:continue
-        score=(rect[2]*3 if title else 0)+area[2]*area[3]/sizes[0]-extra*.4
+        score=(rect[2]*3+100 if title else 0)+area[2]*area[3]/sizes[0]-extra*.4
+        if title and page.get("role")=="cover" and role(title)=="CENTER_TITLE":score+=5
         if best is None or score>best[0]:best=(score,l,title,area,zones)
     if best is None:raise ValueError("no legal content area")
     score,l,title,area,zones=best
     mapping={}
     if heads:
-        mapping[str(heads[0]['id'])]=dict(slot=title['slot'],pt=title_size(heads[0].get('text',''),title['box']))
+        text=heads[0].get('text','')
+        if title:
+            dest=dict(slot=title['slot'],pt=title_size(text,title['box']))
+        else:
+            # No title slot in the eligible layouts. Reserve an editable, independent row.
+            x,y,w,h=area
+            th=min(h*.30,max(.65,.58*len(text.splitlines())))
+            rect=[x,y,w,th]
+            dest=dict(box=rect,pt=title_size(text,rect),compact=True,accent=page.get("theme_emphasis",True))
+            area=[x,y+th+.12,w,h-th-.12]
+        mapping[str(heads[0]['id'])]=dest
+    if not body:
+        return dict(master=l["master"],layout=l["index"],map=mapping,
+                    layout_basis=dict(name=l["name"],strategy="editable title",source_order=list(map(int,mapping))))
     # One transformation per page keeps figures next to their captions and rows aligned.
     records=[(s,bounds(s['box'],s.get('rotation',0))) for s in body]
     left=min(b[0] for s,b in records)
@@ -84,6 +101,11 @@ def reflow(page,source,template):
         if s.get('rotation'):continue
         for other,_ in records:
             b=boxes[other['id']]
+            # Trim a little unoccupied space at the right edge of a left-aligned caption.
+            if (kind(s)=='body' and s.get('text','').strip() and not other.get('rotation')
+                and r[0]<b[0] and overlap(r,b)>.001 and r[0]+r[2]-b[0]<min(.50,.12*r[2])
+                and max(map(measure,s['text'].splitlines()))*(s.get('base_pt') or 18)*1.12/72 < b[0]-r[0]-.12):
+                r[2]=b[0]-r[0]-.055
             if r[1]<b[1] and overlap(r,b)>.001 and r[1]+r[3]-b[1]<min(.18,.25*r[3]):
                 r[3]=b[1]-r[1]-.025
     for s,b in records:

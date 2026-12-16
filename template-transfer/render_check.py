@@ -4,6 +4,29 @@ import re
 import unicodedata
 
 
+def locators(plan,page):
+    """Keep the original path in the plan for verification, optionally publish unambiguous filenames."""
+    from pathlib import Path
+    if not plan.get('source_names_only'):return page['sources']
+    names={}
+    for p in plan['pages']:
+        for s in p['sources']:
+            file=s['file']
+            if names.setdefault(Path(file).name.casefold(),file)!=file:
+                raise ValueError('ambiguous evidence basenames, set source_names_only to false')
+    return [dict(a,file=Path(a['file']).name) for a in page['sources']]
+
+def spatial_text(pdf,n):
+    """Independent visual reading order for script switches. Never alter geometry or evidence checks."""
+    import subprocess,shutil
+    cmd=shutil.which('pdftotext')
+    if cmd:
+        try:
+            pages=subprocess.check_output([cmd,'-layout','-enc','UTF-8',str(pdf),'-'],timeout=25).decode('utf8').split('\f')
+            if len(pages)==n+1 and not pages[-1].strip():return pages[:-1]
+        except (OSError,subprocess.SubprocessError,UnicodeError):pass
+    return ['']*n
+
 def read_pages(path):
     try:
         from pypdf import PdfReader
@@ -136,13 +159,20 @@ def check(pdf,deck,audit,plan):
             hits=[k for k,(t,a,b,*_) in enumerate(spans) if x<=a<x+zw and y<=b<y+zh]
             touched=[spans[k][0] for k in hits]
             row["can_check_simple_overpaint"]=paint is not None
-            if zone.get("text") and hits and paint:
+            expected=zone.get("text","")
+            if "number_parts" in zone:
+                expected=str(i-1+zone["first_number"]).join(zone["number_parts"])
+            if expected and hits and paint:
                 for n,(l,t,r,b) in paint:
                     area=max(0,min(r,x+zw)-max(l,x))*max(0,min(b,y+zh)-max(t,y))
                     if n>hits[0] and area>zw*zh*.05:
                         issues.append([i,"review later fill over protected text",zone["name"],round(area/(zw*zh),3)])
                         break
-            if zone.get("text") and "".join(zone["text"].split()) not in "".join("".join(touched).split()):
+            actual=flat("".join(touched))
+            if "number_parts" in zone:
+                if not re.search(r"(?<!\d)"+re.escape(flat(expected))+r"(?!\d)",actual):
+                    issues.append([i,"check dynamic slide number",zone["name"],expected,actual])
+            elif expected and flat(expected) not in actual:
                 issues.append([i,"check protected text position",zone["name"]])
         results.append(row)
     return [p[2] for p in pages],results,issues

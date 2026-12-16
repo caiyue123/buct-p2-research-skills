@@ -135,7 +135,7 @@ def extract(path):
     return [path.read_text(encoding="utf-8-sig")]
 
 
-def evidence(plan,base):
+def evidence(plan,base,contexts=None):
     docs={}
     checks=[]
     pages=plan["pages"]
@@ -144,6 +144,7 @@ def evidence(plan,base):
     ensure(sum(p["seconds"] for p in pages)==plan["seconds"],"duration mismatch")
     for n,p in enumerate(pages,1):
         ensure(p["claim"].strip() and p["sources"],f"no claim or source on {n}")
+        if contexts is not None:contexts.append([])
         for a in p["sources"]:
             path=base/a["file"]
             if path not in docs:
@@ -151,6 +152,7 @@ def evidence(plan,base):
             page=a["page"]
             ensure(1<=page<=len(docs[path]) and norm(a["quote"]) and norm(a["quote"]) in norm(docs[path][page-1]),
                    f"missing exact evidence anchor on slide {n}: {path.name} p.{page}")
+            if contexts is not None:contexts[-1].append(docs[path][page-1])
             checks.append(dict(slide=n,locator=a,sha256=sha(path)))
     return checks
 
@@ -225,7 +227,26 @@ def add(slide,item,base):
             s=slide.shapes.add_table(len(rows),len(rows[0]),x,y,w,h)
             for i,row in enumerate(rows):
                 for j,val in enumerate(row):
-                    s.table.cell(i,j).text=str(val)
+                    c=s.table.cell(i,j)
+                    c.text=str(val)
+                    if item.get("reading_style"):
+                        from pptx.enum.text import MSO_ANCHOR,PP_ALIGN
+                        from pptx.dml.color import RGBColor
+                        from pptx.enum.dml import MSO_THEME_COLOR
+                        c.fill.solid()
+                        if i==0:c.fill.fore_color.theme_color=MSO_THEME_COLOR.DARK_2
+                        else:c.fill.fore_color.rgb=RGBColor.from_string("F0F4F7" if i%2 else "FFFFFF")
+                        c.margin_bottom=c.margin_top=Pt(2)
+                        c.vertical_anchor=MSO_ANCHOR.MIDDLE
+                        for p in c.text_frame.paragraphs:
+                            p.font.size=Pt(item.get("pt",16))
+                            p.font.bold=not i or not j
+                            p.font.color.rgb=RGBColor.from_string("FFFFFF" if not i else "1D3447")
+                            p.alignment=PP_ALIGN.CENTER if j else PP_ALIGN.LEFT
+            if "weights" in item:
+                weights=item["weights"]
+                ensure(len(weights)==len(rows[0]) and min(weights)>0,"check column weights")
+                for col,weight in zip(s.table.columns,weights):col.width=round(w*weight/sum(weights))
         elif kind=="chart":
             mode={"line":XL_CHART_TYPE.LINE_MARKERS,"bar":XL_CHART_TYPE.BAR_CLUSTERED,
                   "column":XL_CHART_TYPE.COLUMN_CLUSTERED}[item["chart"]]
@@ -297,6 +318,10 @@ def add(slide,item,base):
             if item.get("accent"):
                 from pptx.enum.dml import MSO_THEME_COLOR
                 par.font.color.theme_color=MSO_THEME_COLOR.ACCENT_1
+            if "bold" in item:par.font.bold=item["bold"]
+            if "color" in item:
+                from pptx.dml.color import RGBColor
+                par.font.color.rgb=RGBColor.from_string(item["color"])
     if "name" in item:
         s.name=item["name"]
     return s
@@ -476,7 +501,8 @@ def make(plan_file,out,resume=None):
     mode=plan["mode"]
     ensure(not plan.get("pending_pages"),"resolve pending page mappings first")
     ensure(mode in ("build","edit","transfer"),"invalid mode")
-    anchors=evidence(plan,base)
+    fact_contexts=[]
+    anchors=evidence(plan,base,fact_contexts)
     for page in plan["pages"]:facts.check(page,{"shapes":[],"notes":""})
     template=base/plan["template"]
     source=base/plan["start"] if mode!="build" else None
@@ -593,7 +619,7 @@ def make(plan_file,out,resume=None):
                 for z in zones:
                     if flow.overlap(s["box"],z["box"])>.001:issues.append([i,s["id"],"protected template region",z["name"]])
     tracked=[dict(slide=i,**f) for i,(page,slide) in enumerate(zip(plan["pages"],actual["pages"]),1)
-             for f in [*citations(page,slide),*facts.check(page,slide)]]
+             for f in [*citations(page,slide),*facts.check(page,slide,fact_contexts[i-1])]]
     issues.extend([v["slide"],v["object"],"cited value conflicts: "+v["label"]]
                   for v in tracked if v["status"]=="conflict")
     previous=stale(initial["pages"],actual["pages"]) if mode=="edit" else []
@@ -607,9 +633,9 @@ def make(plan_file,out,resume=None):
         sec=round(60*(words/135+chars/230),1)
         pacing.append(dict(slide=n,budget=page["seconds"],approx_speech_seconds=sec,
                            review_timing=sec>page["seconds"] or sec<.55*page["seconds"]))
-    save(out/"evidence-check.json",dict(statements=tracked,figures=plates,pacing=pacing,previous_values=previous,
+    save(out/"evidence-check.json",dict(statements=tracked,summary=facts.summary(tracked),figures=plates,pacing=pacing,previous_values=previous,
             unresolved=[f for f in tracked if f["status"]!="match"],flags=issues,
-            scope="Literal associations and rectangular workbooks only. Check conditions and units manually."))
+            scope="Literal associations, row and header candidates, selected same-slide consistency checks and rectangular workbooks. Review ambiguous aliases, units, comparisons and context."))
     save(out/"audit.json",dict(mode=mode,audience=plan["audience"],seconds=plan["seconds"],evidence=anchors,
                                plan_hash=hashlib.sha256(json.dumps(plan,sort_keys=True).encode()).hexdigest(),
                                template_sha256=sha(template),input_sha256=sha(source) if source else None,

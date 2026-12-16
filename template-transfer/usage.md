@@ -46,3 +46,28 @@ python -B "$S/verify_result.py" /input/case.json /app/output --plan plan.json
 第一条供阶段验收。第二条只在逐页检查后运行。review.json 需含实际配对的 pptx_sha256、pdf_sha256、audit.json 中的 plan_hash、按页序记录真实复核结果的 page_review 字符串数组、uncertainty 和两个布尔确认项 facts_reviewed、render_reviewed。仍有问题时保留 partial，按许可修改后用新目录重建。文件级核验无法代替人对研究结论、字体和视觉质量的确认。
 
 PowerPoint 有时将旋转文字导成轮廓。若 compliance_checks.rotated_text_pending 有记录，放大实际 PDF，逐个对照页码、对象、文字和角度，确认完整可见、方向正确且没有遮挡。只有全部确认后，才可在 review.json 的 rotated_text_visible 中逐项填写核实过的 slide、object、angle、text，保持原顺序。未确认时保留 partial。越界、重叠、缺少要求显示的内容等问题需另外处理。
+
+## 一页合同与入口的完整示范
+
+以下示范适用于前面两例，取其一运行，另一例换全新工作目录。示例 case.json 内容如下。
+
+```json
+{"case_id":"demo","slide_count":1,"duration_seconds":8,"output_contract":{"required":["case_id","status","editable_source","export_artifact","content_map","compliance_checks","exceptions","uncertainty"],"properties":{"editable_source":{"type":"file","value":"talk.pptx"},"export_artifact":{"type":"file","value":"talk.pdf"}}}}
+```
+
+```sh
+python -B "$S/start.py" init case.json job --template target.pptx --paper paper.txt --build
+# 迁移时把 --build 改为 --source source.pptx
+```
+
+在 job/brief.json 的 pages 中填入对应的对象，保留程序生成的其他顶层字段。新建页例如 `{"seconds":8,"title":"Observation window","body":["The study covered eight days.","Later outcomes were outside the study."],"notes":"The observation window lasted eight days.","refs":[[1,"The observation window was eight days."]]}`。迁移页例如 `{"seconds":8,"claim":"Observation lasted eight days","refs":[[1,"The observation window was eight days."]]}`。正文、路径和引文须改为实际内容。
+
+```sh
+python -B "$S/start.py" make job --export
+python -B "$S/start.py" finish job preview --partial-reason "Awaiting slide and source review"
+# 核实材料，放大导出图逐项检查，按实际情况填写 job/v1-review.json
+python -B "$S/start.py" finish job preview --review job/v1-review.json
+python -B "$S/verify_result.py" case.json preview --plan job/v1.json
+```
+
+preview 中应为 talk.pptx、talk.pdf 和 result.json。受支持的别名见 contract.py。脚本验证常见字段及证据一致性，不能解释所有 JSON Schema 或自然语言。闭合合同未保留升级所需摘要时须另选空目录。运行期间不要跨操作系统切换同一个任务目录中的解释器和 PDF 提取引擎。成果与原稿必须保留相对路径关系，才能在新位置重验原文。

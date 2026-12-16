@@ -7,6 +7,7 @@ import xml.etree.ElementTree as ET
 import hashlib
 from posixpath import normpath
 from pathlib import Path
+from contract import preflight,keep,rule,project
 
 
 def unique(pairs):
@@ -30,53 +31,134 @@ def load(p):
                       parse_constant=finite,parse_float=finite)
 
 
-def consistency(data,root,plan_path=None):
+def changes_match(mode,page,pg,record,index):
+    if not isinstance(record,dict) or record.get('page')!=index or not isinstance(record.get('changes'),list):
+        raise ValueError(f'page {index}: missing object changes')
+    items=record['changes']
+    shapes={s['id']:s for s in pg['shapes']}
+    if mode=='transfer':
+        expected=page['map']
+        if sorted(m['source_id'] for m in items)!=sorted(map(int,expected)):
+            raise ValueError(f'page {index}: incomplete transfer')
+        ids=[m['target_id'] for m in items]
+        for m in items:
+            s=shapes.get(m['target_id'])
+            if (not s or m['destination']!=expected[str(m['source_id'])] or
+                m['actual_box']!=s['box'] or m['bound_slot']!=s.get('slot')):
+                raise ValueError(f'page {index}: incorrect transfer target')
+    elif mode=='build':
+        ids=[m.get('id') for m in items]
+        if len(items)!=len(page['items']) or any(k not in shapes for k in ids):
+            raise ValueError(f'page {index}: missing or unknown object')
+        if any(shapes[k].get('text')!=m.get('text') or shapes[k].get('name')!=m.get('name') for k,m in zip(ids,items)):
+            raise ValueError(f'page {index}: wrong object binding')
+    else:
+        ids=[m['after']['id'] for m in items]
+        if ids!=[op['id'] for op in page.get('edits',[])] or any(k not in shapes for k in ids):
+            raise ValueError(f'page {index}: edit target mismatch')
+    if any(type(k)!=int for k in ids) or mode!='edit' and len(set(ids))!=len(ids):
+        raise ValueError(f'page {index}: bad object IDs')
+
+
+def consistency(data,root,plan_path=None,schema=None,cache=None):
     from deck import extract,norm,sha,load,inventory
-    from evidence import VAL,dec
+    from evidence import VAL,dec,citations
     from facts import check as observations
+    from render_check import read_pages,locators as delivered_sources
+    schema=schema or {}
+    row_spec=rule(schema,'content_map').get('items',{})
+    if not isinstance(row_spec,dict):row_spec={}
+    check_spec=rule(schema,'compliance_checks')
+    checks=data.get('compliance_checks',{})
+    done=data.get('status')=='completed'
+    if data.get('status') not in ('partial','completed'):raise ValueError('unknown status')
+    if not isinstance(checks,dict):raise ValueError('invalid compliance checks')
+    def expect(k,value):
+        if keep(schema,'compliance_checks') and keep(check_spec,k) and checks.get(k)!=value:
+            raise ValueError('incorrect compliance_checks.'+k)
     rows=data.get("content_map")
-    if not isinstance(rows,list) or not rows or not all(isinstance(r,dict) and 'slide' in r for r in rows):return
+    if not isinstance(rows,list) or not rows or not all(isinstance(r,dict) and 'slide' in r for r in rows):
+        raise ValueError('incomplete content map')
+    expect('pages',len(rows))
+    visual=checks.get('manual_visual_review')
+    if not done and visual=='reviewed':
+        notes=checks.get('page_review')
+        if keep(check_spec,'page_review') and (not isinstance(notes,list) or len(notes)!=len(rows) or
+                not all(isinstance(s,str) and s.strip() for s in notes)):
+            raise ValueError('incomplete visual review')
+        expect('export_binding','verified')
+    else:expect('manual_visual_review','reviewed' if done else 'pending')
+    if done:
+        expect('export_binding','verified')
+        if data.get('exceptions') or checks.get('rotated_text_pending'):raise ValueError('unresolved exceptions')
+        if keep(schema,'compliance_checks') and keep(check_spec,'page_review'):
+            notes=checks.get('page_review')
+            if not isinstance(notes,list) or len(notes)!=len(rows) or not all(isinstance(n,str) and n.strip() for n in notes):
+                raise ValueError('incomplete page review')
     plan=load(plan_path) if plan_path else None
     refs=plan_path.parent if plan_path else root
     if plan:
         import hashlib
         digest=hashlib.sha256(json.dumps(plan,sort_keys=True).encode()).hexdigest()
-        if (data.get("compliance_checks") or {}).get("plan_sha256",digest)!=digest:raise ValueError("stale plan")
+        expect('plan_sha256',digest)
+        expect('template_sha256',sha(refs/plan['template']))
+        if plan['mode']!='build':expect('input_sha256',sha(refs/plan['start']))
+        expect('duration_seconds',plan['seconds'])
     if any(type(r['slide'])!=int or r['slide']!=j for j,r in enumerate(rows,1)):raise ValueError('incomplete or duplicate page index')
     clocks=[r.get('seconds') for r in rows]
     amount=plan['seconds'] if plan else (data.get('compliance_checks') or {}).get('duration_seconds')
-    if amount is not None and (not all(type(t)==int and t>0 for t in clocks) or sum(clocks)!=amount):
+    if keep(row_spec,'seconds') and amount is not None and (not all(type(t)==int and t>0 for t in clocks) or sum(clocks)!=amount):
         raise ValueError('duration mismatch')
     docs={}
+    if cache is None:cache={}
+    # A cache is local to one finish call. Rehash each readback before reusing a parse.
+    def readback(path,kind,parse):
+        digest=sha(path)
+        if (kind,digest) not in cache:cache[kind,digest]=parse(path)
+        return cache[kind,digest],digest
     source=data.get("editable_source")
     pages=None
     if isinstance(source,str) and source.lower().endswith('.pptx'):
         file=(root/source).resolve()
         if not file.is_relative_to(root.resolve()):raise ValueError('source path outside delivery')
-        pages=inventory(file)['pages']
+        pages,pptx_digest=readback(file,'pptx',lambda p:inventory(p)['pages'])
         if len(pages)!=len(rows):raise ValueError("wrong content_map length")
     if plan and (len(rows)!=plan['count'] or data['case_id']!=plan['case_id']):raise ValueError("wrong case/plan")
+    rendered,pdf_digest=readback(root/data['export_artifact'],'pdf',lambda p:list(read_pages(p)))
+    if len(rendered)!=len(rows):raise ValueError('wrong PDF page count')
+    expect('fonts',sorted({s[4] for p in rendered for s in p[3] if s[4]}))
+    expect('pptx_sha256',pptx_digest)
+    expect('pdf_sha256',pdf_digest)
     for i,row in enumerate(rows):
         if plan:
-            for k in ('sources','claim','seconds'):
-                if row.get(k)!=plan['pages'][i].get(k):raise ValueError(f"page {i+1}: plan mismatch {k}")
-        if not row.get('sources'):raise ValueError('missing page evidence')
+            page=plan['pages'][i]
+            expected=project(dict(sources=delivered_sources(plan,page),claim=page['claim'],seconds=page['seconds'],
+                               visible_anchors=page.get('must_show',[])),row_spec)
+            for k,v in expected.items():
+                if row.get(k)!=v:raise ValueError(f"page {i+1}: plan mismatch {k}")
+            if keep(row_spec,'changes'):changes_match(plan['mode'],page,pages[i],row.get('changes'),i+1)
+        locators=page['sources'] if plan else row.get('sources')
+        if not locators:raise ValueError('missing page evidence')
         texts=[]
-        for n,a in enumerate(row['sources']):
+        contexts=[]
+        for n,a in enumerate(locators):
             if not isinstance(a,dict) or not all(k in a for k in ('file','quote','page')):
                 if plan:raise ValueError("missing locator details")
                 continue
             p=(refs/a['file']).resolve()
             if not plan and not p.is_relative_to(root.resolve()):raise ValueError('external evidence needs --plan')
             if not p.is_file():raise ValueError(f"page {i+1}: unknown evidence file")
-            if p not in docs:docs[p]=(extract(p),sha(p))
+            if p not in docs:docs[p]=readback(p,p,extract)
             doc,digest=docs[p]
             if type(a['page'])!=int or not 1<=a['page']<=len(doc) or not norm(a['quote']) or norm(a['quote']) not in norm(doc[a['page']-1]):
                 raise ValueError(f"page {i+1}: wrong source locator")
             if 'provenance' in row and row['provenance'][n]!=digest:raise ValueError("evidence digest mismatch")
             texts.append(a['quote'])
+            contexts.append(doc[a['page']-1])
         if pages:
             pg=pages[i]
+            if done and any(not norm(k) or norm(k) not in norm(rendered[i][2]) for k in row.get('visible_anchors',[])):
+                raise ValueError('absent PDF anchor')
             if 'notes' in row and row['notes']!=pg['notes']:raise ValueError("stale notes")
             if 'layout' in row and row['layout']!=pg['layout']:raise ValueError("wrong slide layout")
             if not plan and texts:
@@ -84,13 +166,18 @@ def consistency(data,root,plan_path=None):
                 numbers={dec(m[1]) for m in VAL.finditer(support)}
                 if any(dec(m[1]) not in numbers for m in VAL.finditer(row.get('claim',''))):
                     raise ValueError("unsupported numeric claim")
-            if plan and data.get("status")=="completed" and any(v['status']=='conflict' for v in observations(plan['pages'][i],pg)):
-                raise ValueError("unresolved factual conflict")
+            if plan:
+                facts=[dict(slide=i+1,**v) for v in [*citations(page,pg),*observations(page,pg,contexts)]]
+                def ordered(values):
+                    return sorted(json.dumps(v,sort_keys=True) for v in values)
+                if keep(row_spec,'fact_checks') and ordered(row.get('fact_checks',[None]))!=ordered(project(facts,rule(row_spec,'fact_checks'))):
+                    raise ValueError(f'page {i+1}: stale or missing fact checks')
+                if done and any(v['status']=='conflict' for v in facts):raise ValueError("unresolved factual conflict")
 
-def check(case_file,root,plan_path=None):
-    case=load(case_file)
+def check(case_file,root,plan_path=None,*,cache=None):
+    info=preflight(case_file)
     result=load(root/"result.json")
-    if not isinstance(result,dict) or result.get("case_id")!=case["case_id"]:
+    if not isinstance(result,dict) or result.get("case_id")!=info["case_id"]:
         raise ValueError("case_id mismatch")
     errors=[]
     notes=[]
@@ -242,9 +329,17 @@ def check(case_file,root,plan_path=None):
                         errors.append("number out of range "+loc)
             else:
                 notes.append("inspect field constraints "+loc)
-    fields(result,case["output_contract"],"")
+    fields(result,info['schema'],"")
+    schema=dict(info['schema'],properties={k:rule(info['schema'],name) for k,name in info['fields'].items()})
+    result={k:result[name] for k,name in info['fields'].items() if name in result}
+    for k,n in info['files'].items():
+        if result.get(k)!=n:errors.append("wrong filename "+k)
+        elif n not in fingerprints:artifact(n,k)
     checks=result.get("compliance_checks")
     if isinstance(checks,dict):
+        for k in ('renderer','template_sha256','input_sha256','fonts','duration_seconds','plan_sha256','pptx_sha256','pdf_sha256'):
+            if k in checks and k in result and checks[k]!=result[k]:
+                errors.append("inconsistent "+k)
         for key,artifact_key in (("pptx_sha256","editable_source"),("pdf_sha256","export_artifact")):
             rel=result.get(artifact_key)
             if key in checks and isinstance(rel,str) and fingerprints.get(Path(rel).as_posix())!=checks[key]:
@@ -253,8 +348,8 @@ def check(case_file,root,plan_path=None):
             errors.append("stale export binding")
     if errors:
         raise ValueError(" | ".join(errors))
-    consistency(result,root,plan_path)
-    return {"case_id":case["case_id"],"basic_checks":True,"manual_review":notes,"sha256":fingerprints}
+    consistency(result,root,plan_path,schema,cache)
+    return {"case_id":info["case_id"],"basic_checks":True,"manual_review":notes,"sha256":fingerprints}
 
 
 if __name__=="__main__":

@@ -1,33 +1,38 @@
 ---
 name: template-transfer
-description: "按指定 PPTX 模板迁移学术报告，或从论文、数据和目标模板新建可编辑汇报。核对原生对象、备注、科学证据、真实导出及逐页例外。"
+description: "按指定 PPTX 模板迁移学术报告，或以论文和目标模板新建可编辑汇报。保留原生图表、工作簿与讲稿，按工单复核科学证据、实际渲染和交付清单。"
 ---
 
 # 学术汇报模板适配
 
-读取实际 case.json、任务说明、工单和所有输入文件。先记下 case_id、交付字段、受众、语言、时长、页数、不可改动项、允许的版式与工具。按合同决定输出名称和位置。原论文及正式勘误优先。示例数据只演示接口。
+先读完整工单与原始材料，确认受众、语言、时长、页数、版式权限、是否能删除模板样例页、不可改动项、输出目录及字段。以下路径用实际值替换，S 指向本目录。仅在获准后用模板重新生成页面。保持输入只读。先看最长标题、信息最密的一页、页脚与标识在导出中的表现。
 
-## 先选路径
+## 从工单开始
 
-- 已有源 PPTX 时选 transfer。确认是否必须逐页保留、是否允许移除模板样例页。保留备注、隐藏属性、页内对象及数据。必要的内容更正须单独授权并留证。
-- 只有论文和模板时选 build。按研究问题、方法、主要发现、适用边界编排。为每页写有来源的标题、讲稿和时间，分别核对载荷、分母、条件、图号及单位。正文只放能解释该页主张的图表和文字。禁止整页截图。
-- 模板必须保留原生占位符时使用 slots_only 并逐项核实实际绑定。遇到不兼容的占位符需另做适配。没有授权时不可删掉未匹配的内容。
-
-## 最短流程
-
-在可写的工作目录操作。S 为本作品目录，使用实际路径。按[两种最小示例](usage.md)准备 brief.json。先检查模板及源稿，给密集页、公式、图注、长标题和页脚留出空间。禁止把示例 ID 直接套到未知文稿。
+在同一环境运行下列命令。需要 Python 3.10+、python-pptx、Pillow、lxml、openpyxl、pypdf 或 PyMuPDF，预览 PNG 用 Poppler。自动导出用 LibreOffice。详细依赖和底层接口见 [usage.md](usage.md)。
 
 ```sh
-python -B "$S/deck.py" inspect target.pptx template.json
-python -B "$S/run.py" plan.json work1 --brief brief.json --export
+python -B "$S/start.py" init input/case.json job --seconds 180
 ```
 
-没有 LibreOffice 时去掉 --export。用授权的真实导出器打开 work1/presentation.pptx，导出 work1/presentation.pdf，记录两文件摘要及引擎，再执行 `python -B "$S/run.py" plan.json work1`。若输入、计划、文件变化则重做，禁止用旧 PDF 补齐本次交付。
+按实际时长设置。默认同目录 target.pptx、paper.pdf，有 source.pptx 就迁移。其他路径加 --template、--paper、--source，强制新建用 --build --count N。检查 job/contract.json 和 template.json，未知必填项须按工单另行适配。**只需编辑 job/brief.json 即可生成首稿。** 查看 paper.json 的 PDF 物理页和原文。
 
-- 有 pending_pages 时只修补清单中页面，保留其余映射。使用 layout.py 重新规划。内容阶段异常检查 failure.json 和 checkpoint.json，允许时从已核准前缀恢复。
-- 逐页打开 PDF 或 PNG，比对可编辑源文件与原材料。检查标题分行、字号、强调色、表格行高、标识、备注、页序、公式、坐标轴和图号。优先换版式和重排，不能靠压小字号、剪掉图注、调换标签或更改科学结论来消除告警。
-- 阅读 audit.json、evidence-check.json、fit.json（迁移）、render-check.json。区分已匹配、冲突和需核实。逐条回查论文，尤其检查跨语言、复杂公式、多系列图和衍生统计量。空的告警列表不能代替检查。
+- **迁移**。对照 source.json 逐页核对 claim。按原稿保留顺序、正文、备注、隐藏状态、可编辑表格和原生图表。先留空布局选择，由程序自动择版。核实 suggestions.json 里同页从 1 开始的候选后可填 `"refs":[2,3]`。候选来自数字和词语匹配，可能跨行或不相关，须核实上下文和表头。也可直接写原文短引。需要严格匹配占位符时在 brief 顶层设置 slots_only 为 true，逐项核实对象绑定。
+- **新建**。每页写 title、body 字符串数组、notes、refs。可写 claim、footer 及一项 visual。按问题、方法、结果和适用边界组织，各页给出具体结论和证据，说明分母、实验条件、指标方向及单位。原生表格示例为 `"visual":{"kind":"table","rows":[["方案","时间 (s)"],["A","8"]],"weights":[2,1]}`。文字配图表时用一句简短导读。首稿采用内容版式和自由正文框，深色底、复杂多栏、严格占位符请用 [显式 items](usage.md)。
+- 两种路径均支持 `"refs":[[1,"exact words on physical page 1"]]`。实际填写同一 PDF 里的连续原文。额外文件和行列关系用 sources。不要用数字相同代替主张与来源相符。按实际报告调整逐页秒数，保持总秒数。
 
-## 交付
+## 导出和复核
 
-使用实际 output_contract。按 usage.md 写入工作单要求的 PPTX、真实 PDF 和 result.json。仅在材料、渲染与例外都已复核时确认完成。缺少来源、无法判断或工具故障要分别标记并保留可用部分。内容仍待核对时保留 partial。不要在工作目录外寻找本机测试文件。
+```sh
+python -B "$S/start.py" make job --export
+pdftoppm -scale-to 1400 -png job/v1/presentation.pdf job/page
+```
+
+先看 job/v1/result-draft.json 的 exceptions、evidence-check.json、fit.json（迁移）、render-check.json。逐页看真实导出图，对照原稿和论文，检查字号层级、行尾、表格、页码、标识、图例和公式。检查讲稿、图表与原文行列的对应关系，特别关注正负号、单位、百分比和百分点。多级表头、跨语言、条件和方向要主动回查。证据状态 match、conflict、review 分别表示局部吻合、冲突、待核。没有告警也需核实。
+
+有问题修正 brief 后重新 make 并加 --rev v2，后续命令也加 --rev v2。若 pending_pages 非空，只补问题页，见 usage.md。无 LibreOffice 时去掉 --export，按 usage.md 用授权导出器配对，执行 `python -B "$S/start.py" inspect job`。无法出图须如实说明。禁止截图替代可编辑对象、回填过期 PDF 或未经许可改写源稿。
+
+## 按实际合同交付
+
+- 审核通过后填写自动生成的 job/v1-review.json。逐页记录事实与视觉复核、剩余限制，保留摘要，核实后才将两项确认改为 true。执行 `python -B "$S/start.py" finish job output --review job/v1-review.json`。
+- 尚有冲突或授权不足时使用 `python -B "$S/start.py" finish job output --partial-reason "写清页号、原稿值、证据、影响和待办"`。保持 partial。已看完导出图但仍需保留事实冲突时，可在复核表加 `"status":"partial"`，填写实际视觉复核、逐页记录及 uncertainty 后单独使用 --review。未决项会一并记录在 exceptions。默认清单中的来源为原文件名，需保留路径时在 brief 中把 source_names_only 设为 false。交付只含合同要求的文件，未经复核的普通阶段稿可在复核后原位升级为完全同一稿件的完成版。重做后的新稿另选空目录。

@@ -67,8 +67,29 @@ def protected(slide,width,height):
             if obj.is_placeholder:continue
             dims=[obj.left,obj.top,obj.width,obj.height]
             if None in dims or min(dims[2:])<=0 or obj.width*obj.height>.35*width*height:continue
-            if obj.has_text_frame and obj.text.strip() or obj._element.tag.endswith(("}pic","}grpSp","}graphicFrame")):
-                out.append(dict(name=obj.name,origin=name,text=obj.text.strip() if obj.has_text_frame else "",box=[round(v/914400,5) for v in dims]))
+            text=obj.text.strip() if obj.has_text_frame else ""
+            zone=dict(name=obj.name,origin=name,text=text,box=[round(v/914400,5) for v in dims])
+            if obj.has_text_frame:
+                runs=obj._element.findall("./{*}txBody/{*}p/*")
+                if any(r.get("type","").lower()=="slidenum" for r in runs):
+                    # Preserve literal runs around the field even when its XML cache is stale.
+                    zone["number_parts"]=[""]
+                    for r in runs:
+                        if r.get("type","").lower()=="slidenum":zone["number_parts"].append("")
+                        else:zone["number_parts"][-1]+=r.findtext("{*}t","")
+                    zone["first_number"]=int(slide.part.package.presentation_part._element.get("firstSlideNum","1"))
+            if not (text or "number_parts" in zone or obj._element.tag.endswith(("}pic","}grpSp","}graphicFrame"))):
+                # Narrow coloured rails and footer strips, not full-size background panels.
+                x,y,w,h=dims
+                vertical=h>=.4*height and w<=.22*width and (x<=.05*width or x+w>=.95*width)
+                horizontal=w>=.4*width and h<=.15*height and (y<=.05*height or y+h>=.95*height)
+                if not (vertical or horizontal) or x>=width or y>=height or x+w<=0 or y+h<=0:continue
+                if not any(obj._element.find("./{*}spPr/{*}"+tag) is not None for tag in ("solidFill","gradFill","pattFill","blipFill")):continue
+                # A banner deliberately backing a title is part of the native design.
+                if horizontal and any(t.top is not None and t.height and y<=t.top+t.height/2<=y+h
+                       and str(t.placeholder_format.type).startswith(("TITLE","CENTER_TITLE")) for t in layout.placeholders):continue
+                zone["band"]=True
+            out.append(zone)
     return out
 
 def fit_region(rect,zones):
