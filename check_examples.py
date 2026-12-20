@@ -3,6 +3,27 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import importlib.util
 import json
+import sys
+
+
+def check_plots(entry):
+    """Exercise real result bindings without loading the rendering dependencies."""
+    from bindings import equal_fields
+    expected = {"plot": {"file": "sample/figure.pdf", "n": 3}, "medians": [2, 5]}
+    equal_fields(expected, json.loads(json.dumps(expected)))
+    for changed in [
+        {"medians": [2, 5]},
+        dict(expected, plot={"file": "other/figure.pdf", "n": 3}),
+        dict(expected, plot={"file": "sample/figure.pdf", "n": "3"}),
+        dict(expected, plot={"file": "sample/figure.pdf"}),
+        dict(expected, medians=[2]),
+        dict(expected, medians=[2, 4]),
+    ]:
+        try:
+            equal_fields(expected, changed)
+        except ValueError:
+            continue
+        raise AssertionError("stale plot reference or value accepted")
 
 
 def check(entry):
@@ -24,6 +45,29 @@ def check(entry):
             return True
         item=dict(type="object",required=["seconds"],properties=dict(seconds=dict(type="integer",minimum=1)))
         spec=dict(properties=dict(pages=dict(type="array",minItems=1,items=item)),required=["pages"])
+        if entry.name == "template-transfer":
+            # Its current schema expects content_map, plus a real pair of named artifacts.
+            case.write_text(json.dumps(dict(case_id="lab", output_contract=dict(
+                properties={"content_map":spec["properties"]["pages"]}, required=["content_map"]
+            ))), encoding="utf8")
+            files = v.preflight(case)["files"]
+            for name in files.values():
+                (output/name).write_bytes(b"deliberately malformed")
+            def problems(rows):
+                data = dict(case_id="lab", status="complete", content_map=rows, **files)
+                (output/"result.json").write_text(json.dumps(data), encoding="utf8")
+                try:
+                    v.check(case, output)
+                except ValueError as err:
+                    return set(str(err).split(" | "))
+                raise AssertionError("damaged files accepted")
+            broken = {"invalid PPTX container editable_source", "invalid PDF header export_artifact"}
+            if problems([{"seconds":1}]) != broken:
+                raise AssertionError("expected a valid content_map and two damaged artifacts")
+            for rows in ([],[{}],[{"seconds":True}],[{"seconds":0}]):
+                if not any("content_map" in message for message in problems(rows) - broken):
+                    raise AssertionError("bad content_map accepted")
+            return
         if not accepts(spec,dict(pages=[dict(seconds=1)])):
             raise AssertionError("valid example rejected")
         for pages in ([],[{}],[dict(seconds=True)],[dict(seconds=0)]):
@@ -40,5 +84,12 @@ if __name__=="__main__":
     if len(entries)!=9:
         raise SystemExit("expected nine skills")
     for folder in entries:
-        check(folder)
+        sys.path.insert(0, str(folder))
+        try:
+            if folder.name == "evidence-plots":
+                check_plots(folder)
+            else:
+                check(folder)
+        finally:
+            sys.path.pop(0)
         print(folder.name,"valid example accepted, 6 invalid examples rejected")
