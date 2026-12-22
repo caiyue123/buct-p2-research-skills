@@ -1,7 +1,7 @@
 """Surface disagreements between sources separately from errors introduced in slides."""
 from collections import Counter
 import json,re
-from evidence import VAL,dec,clean
+from evidence import numeric_fields,dec,clean
 from quantities import half
 
 TABLE=re.compile(r"(?:\btable\.?|表)\s*(s?\d+[a-z]?)(?![a-z0-9])",re.I)
@@ -88,8 +88,8 @@ def dispersion(page,base,docs,log):
         if len(refs)!=1:continue
         nxt=lines[refs[0]+1]
         if not re.match(r"^(?:variance\b|方差)\s*",nxt,re.I):continue
-        sd=[dec(x) for x in VAL.findall(a["quote"])]
-        var=[dec(x) for x in VAL.findall(nxt)]
+        sd=[dec(x) for x in numeric_fields(a["quote"])]
+        var=[dec(x) for x in numeric_fields(nxt)]
         if len(sd)!=len(var) or not sd:continue
         mismatches=[]
         for j,(x,y) in enumerate(zip(sd,var),1):

@@ -5,6 +5,15 @@ from urllib.parse import unquote
 import posixpath
 import hashlib
 import math
+import re
+
+def bbox_xml(raw):
+    """Only for Poppler's XHTML. Flag obsolete font control glyphs without altering page geometry."""
+    s=raw.decode('utf-8','replace')
+    s,n=re.subn(r'[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]', '\ufffd',s)
+    if n:print('Review',n,'invalid control glyph(s) in bbox text on the original page. The image is unchanged.')
+    return ET.fromstring(s)
+
 
 def package(path):
     ids={}
@@ -105,7 +114,7 @@ def figure(item,base):
     args=["-f",p,"-l",p]
     def invoke(args):
         return subprocess.run(args,check=True,timeout=40,capture_output=True).stdout
-    tree=ET.fromstring(invoke(["pdftotext",*args,"-bbox",str(src),"-"]))
+    tree=bbox_xml(invoke(["pdftotext",*args,"-bbox",str(src),"-"]))
     page=tree.find(".//{*}page")
     if page is None or x+w>float(page.get("width")) or y+h>float(page.get("height")):raise ValueError("clip outside paper")
     words=[]
@@ -113,12 +122,16 @@ def figure(item,base):
         a,b,c,d=[float(word.attrib[k]) for k in ("xMin","yMin","xMax","yMax")]
         if x<=a and y<=b and c<=x+w and d<=y+h:words.append(word.text or "")
     required=item["retain"]
-    if not required or not isinstance(required,list):raise ValueError("specify required labels, axes or scales")
+    if not isinstance(required,list) or (not required and not item.get('visual_labels','').strip()):
+        raise ValueError("specify required labels, axes or scales")
+    if not required:
+        print("Visual verification required for this panel",item["figure_id"],item['visual_labels'])
     found=" ".join(words).split()
     for key in required:
         tokens=key.split()
         if not tokens or not any(found[i:i+len(tokens)]==tokens for i in range(len(found))):
-            raise ValueError("missing or clipped figure label "+key)
+            possible=[t for t in found if any(token in t for token in tokens)][:8]
+            raise ValueError(f"missing or clipped figure label {key!r} on page {p}. Inspect the crop and TSV tokens {possible}")
     crop=["-x",str(math.floor(x*3)),"-y",str(math.floor(y*3)),"-W",str(math.ceil((x+w)*3)-math.floor(x*3)),"-H",str(math.ceil((y+h)*3)-math.floor(y*3))]
     with tempfile.TemporaryDirectory() as td:
         stem=Path(td)/"extract"

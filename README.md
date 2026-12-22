@@ -10,13 +10,25 @@
 | [多步骤分析](analysis-replay/SKILL.md) | 检查点、失效文件和重跑记录 | [配置](analysis-replay/plan.md) |
 | [系列图一致性](series-style/SKILL.md) | 素材与插槽、箭头方向和复用计划 | [验证](series-style/SUBMISSION.md) |
 | [科研图标签校对](figure-label-guard/SKILL.md) | 局部差异、保护区与逐字回读 | [验证](figure-label-guard/SUBMISSION.md) |
-| [论文转演示稿](paper-to-talk/SKILL.md) | 页级引文、数字和单位核查 | [示例](paper-to-talk/usage.md) |
+| [论文转学术 PPT](paper-to-talk/SKILL.md) | 逐页主张与原文、原生表格、讲稿和实际导出画面 | [制稿手册](paper-to-talk/session.md) · [改稿示例](paper-to-talk/craft.md) |
 | [演示稿局部编辑](deck-revision/SKILL.md) | 原生对象、备注和框外像素变化 | [示例](deck-revision/usage.md) |
 | [模板迁移](template-transfer/SKILL.md) | 逐对象去向、版式和表格网格 | [示例](template-transfer/usage.md) |
 
 ## 本地试用
 
 使用 Python 3.10 或以上版本。在仓库根目录运行 `python -B check_examples.py`。此检查只需标准库。科研数据可视化检查结果中的图件引用和统计值能否与登记值一致，其他目录检查嵌套清单和损坏文档。科学结论和图件可读性需要结合数据另行复核。
+
+### 试做一份学术报告
+
+[论文转学术 PPT 6.2.4](paper-to-talk/SKILL.md)适用于组会、学术会议、结课答辩和竞赛评议。将论文全文、指定模板、听众、页数和时长交给加载该目录的 Agent。先看[中文写法和页序](paper-to-talk/craft.md)，或用下面的虚构数据检查本机能否生成和导出可编辑幻灯片。
+
+按[制稿手册](paper-to-talk/session.md)安装演示文稿依赖，准备中文字体、Poppler 和 PowerPoint 或 LibreOffice。在仓库根目录运行，使用尚不存在的输出目录。
+
+```sh
+python -B paper-to-talk/workshop.py example-talk --checks --engine auto
+```
+
+打开 `example-talk/talk/presentation.pptx` 和同名 PDF。第 3 页比较两种织物在不同入射角下的透过率。换一个角度，两种织物的遮光效果排名会互换。对照备注和 `example-talk/contrast.json` 查看正文与口头表述是否说反了。[方法与实测边界](paper-to-talk/SUBMISSION.md)列出了开发中发现的问题。
 
 ### 复现科研数据可视化示例
 

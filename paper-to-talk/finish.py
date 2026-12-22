@@ -4,23 +4,78 @@ import json
 import os
 import shutil
 import tempfile
+import re
+from zipfile import ZipFile
+from xml.etree import ElementTree as ET
 from pathlib import Path
 from collections import defaultdict
 from deck import sha, save, ensure
 from verify_result import load, check
+from contract import assess, schema_fields as fields
 import anchors
 import proof
 
 
-def inspect(plan_file, run):
+def environment(run,checks):
+    """Report declared names separately from PDF font resources. Neither proves substitution."""
+    with ZipFile(run/"presentation.pptx") as z:
+        declared=sorted({e.get("typeface") for name in z.namelist()
+                         if name.startswith(("ppt/slides/slide","ppt/charts/chart")) and name.endswith(".xml")
+                         for e in ET.fromstring(z.read(name)).iter() if e.get("typeface")})
+    pair=load(run/"export-link.json") if (run/"export-link.json").exists() else {}
+    version=re.search(r"\d+(?:\.\d+)+",str(checks["renderer"]))
+    checks["renderer_version"]=pair.get("renderer_version") or (version[0] if version else None)
+    fonts=checks["fonts"]=dict(declared=declared,pdf_resources=None,substitutions="unverified")
+    pdf=run/"presentation.pdf"
+    if not pdf.is_file():return
+    try:
+        try:
+            from pypdf import PdfReader
+        except ImportError:
+            try:import pymupdf as fitz
+            except ImportError:import fitz
+            with fitz.open(pdf) as doc:
+                names={f[3] for pg in doc for f in pg.get_fonts()}
+        else:
+            names=set()
+            for pg in PdfReader(str(pdf)).pages:
+                resources=pg.get("/Resources",{}).get_object() if pg.get("/Resources") else {}
+                if resources.get("/Font"):
+                    for f in resources["/Font"].values():
+                        names.add(str(f.get_object().get("/BaseFont","")).lstrip("/"))
+        fonts["pdf_resources"]=sorted({re.sub(r"^[A-Z]{6}\+","",s) for s in names if s})
+    except Exception as exc:
+        fonts["read_error"]=type(exc).__name__
+
+
+def inspect(plan_file, run,case_file=None):
     plan=load(plan_file)
     result=proof.inspect(plan,run,plan_file.parent,write=False,allow_missing=True)
     checks=result["compliance_checks"]
     finding=anchors.check(plan_file, run/"presentation.pptx")
     audit=load(run/"audit.json")
     checks.update(template_sha256=audit["template_sha256"],template=plan["template"],audience=plan["audience"])
+    checks["evidence_sha256"]=sorted({x["sha256"] for x in audit["evidence"]})
+    environment(run,checks)
+    if case_file:
+        report=assess(case_file,checks,run/"presentation.pptx")
+        ensure(report["case_id"]==plan["case_id"],"plan/case mismatch")
+        checks["ticket"]=report
+        result["exceptions"].extend([[error] for error in report["conflicts"]])
     checks["number_review"]=[dict(slide=t["slide"],object=t["object"],token=t["token"])
                              for t in finding["unresolved"]]
+    # Recomputed from the saved slide, even when the audit predates these checks.
+    decisions=[]
+    for t in finding["attribution"]:
+        if not (t["test"].startswith("comparison") or t["test"] in
+                ("scope_extension","condition_assignment","direction_across_fields","required_condition")):
+            continue
+        brief={k:v for k,v in t.items() if k not in ("cases","original","changed")}
+        page=result["content_map"][t["slide"]-1]
+        brief["page_claim"]=page["claim"]
+        decisions.append(brief)
+        page.setdefault("claim_review",[]).append(brief)
+    checks["claim_review"]=decisions
     drawn={(r[0],str(r[1]),r[2]) for r in result["exceptions"] if len(r)>=3}
     for c in finding["conflicts"]:
         key=(c["slide"],str(c["object"]),c["test"])
@@ -44,15 +99,11 @@ def summary(result):
     for t in cc["number_review"]:
         pages[t["slide"]]["numbers"].add(t["token"])
     return dict(case_id=result["case_id"],slides=cc["pages"],export_pair_verified=cc["export_pair_verified"],
+                claim_review=cc["claim_review"],ticket=cc.get("ticket"),duration_seconds=cc["duration_seconds"],fonts=cc["fonts"],
+                renderer=cc["renderer"],renderer_version=cc["renderer_version"],
                 checks=science.get("checks",{}),per_slide={n:{k:sorted(s) for k,s in pages[n].items()} for n in sorted(pages)},
                 review_template=dict(pptx_sha256=cc["pptx_sha256"],pdf_sha256=cc["pdf_sha256"],
                     visual=False,science=False,notes=False,disposition="",uncertainties=[]))
-
-
-def fields(spec):
-    if isinstance(spec,list):
-        return {x.get("name",x.get("key")):x for x in spec if isinstance(x,dict)}
-    return spec.get("properties",spec) if isinstance(spec,dict) else {}
 
 
 def project(data,spec):
@@ -68,7 +119,7 @@ def project(data,spec):
 
 
 def status_for(rule,done):
-    labels=("complete","completed","success","ok","locally_reviewed") if done else ("partial","incomplete")
+    labels=("complete","completed","success","ok","locally_reviewed","done","ready") if done else ("partial","incomplete","draft","pending")
     if isinstance(rule,dict):
         choices=[rule["const"]] if "const" in rule else rule.get("enum",labels)
         return next((x for x in choices if isinstance(x,str) and x.lower() in labels),labels[0])
@@ -78,7 +129,8 @@ def status_for(rule,done):
 def prepare(result,spec,review,extra):
     checks=result["compliance_checks"]
     for name in ("pptx_sha256","pdf_sha256"):
-        ensure(name not in review or review[name]==checks[name],"review belongs to different files")
+        if review:
+            ensure(review.get(name) and review[name]==checks[name],"missing or stale review digest: "+name)
     reasons=[]
     for name in ("visual","science","notes"):
         if review.get(name) is not True:reasons.append("pending "+name+" review")
@@ -98,16 +150,19 @@ def prepare(result,spec,review,extra):
         if key in result:
             rule=f.get(key,{})
             if isinstance(rule,dict):result[key]=rule.get("const",rule.get("value",result[key]))
-    if "uncertainties" in f:result["uncertainties"]=checks["uncertainties"]
+    if "uncertainties" in f or "uncertainties" in checks.get("ticket",{}).get("required",[]):
+        result["uncertainties"]=checks["uncertainties"]
     ensure(not set(extra).intersection(set(result)|{"export_artifact"}),"extra cannot replace generated fields")
     for key,val in extra.items():
         if isinstance(val,dict) and set(val)=={"$field"}:
             val=result[val["$field"]]
         result[key]=val
     delivered=project(result,spec)
-    if not done:
-        ensure("status" in delivered and any(k in delivered for k in ("exceptions","compliance_checks","limitations")),
-               "cannot represent partial result safely under this contract")
+    if not done and not ("status" in delivered and "exceptions" in delivered and
+                          "editable_source" in delivered and "pptx_sha256" in delivered.get("compliance_checks",{})):
+        # A closed schema may have no representation for a recoverable draft.
+        # Keep its identity and limitations explicit. It will fail validation until upgraded.
+        delivered=result
     return delivered,done
 
 
@@ -122,7 +177,7 @@ def safe(name,suffix):
 def deliver(plan,run,case_file,out,review=None,extra=None):
     case=load(case_file)
     ensure(load(plan)["case_id"]==case["case_id"],"plan/case mismatch")
-    result=inspect(plan,run)
+    result=inspect(plan,run,case_file)
     delivered,done=prepare(result,case["output_contract"],review or {},extra or {})
     ensure(not out.is_symlink() and run.resolve()!=out.resolve(),"use a distinct output folder")
     out.mkdir(parents=True,exist_ok=True)
@@ -138,7 +193,16 @@ def deliver(plan,run,case_file,out,review=None,extra=None):
             shutil.copyfile(run/src,stage/p)
             ensure(sha(stage/p)==h,"files changed while staging")
         save(stage/"result.json",delivered)
-        verification=check(case_file,stage)
+        def verify(folder):
+            try:return check(case_file,folder)
+            except ValueError as exc:
+                if done:raise
+                return dict(basic_checks=False,error=str(exc))
+        verification=verify(stage)
+        conflicts=result["compliance_checks"]["ticket"]["conflicts"]
+        response=dict(status=result["status"],verified=verification,
+                      contract_valid=verification["basic_checks"] and not conflicts,
+                      conflicts=conflicts,exceptions=len(result["exceptions"]))
         # Install result last. Roll back on a failed replacement, even on a read-only parent.
         paths=[p for _,p,_ in files]+[Path("result.json")]
         targets=[p for p in paths if (out/p).exists() or (out/p).is_symlink()]
@@ -148,14 +212,16 @@ def deliver(plan,run,case_file,out,review=None,extra=None):
         if targets:
             old=load(out/"result.json")
             same=all((out/p).is_file() and sha(out/p)==sha(stage/p) for p in paths)
-            if same:return dict(status=result["status"],verified=verification,unchanged=True)
-            ensure(old.get("case_id")==case["case_id"] and str(old.get("status")).lower() in ("partial","incomplete")
+            if same:return dict(response,unchanged=True)
+            ensure(old.get("case_id")==case["case_id"] and str(old.get("status")).lower() in ("partial","incomplete","draft","pending")
                    and done,"existing delivery protected, use a fresh output directory")
+            ensure(old.get("editable_source")==result["editable_source"] and (out/files[0][1]).is_file()
+                   and sha(out/files[0][1])==files[0][2],"different source protected, use a fresh output directory")
             for src,p,h in files:
                 if p in targets:
                     key="pptx_sha256" if src.endswith(".pptx") else "pdf_sha256"
                     ensure(sha(out/p)==old.get("compliance_checks",{}).get(key),"untracked artifact protected")
-        backup=stage/".previous"
+        backup=Path(tempfile.mkdtemp(dir=stage))
         installed=[]
         try:
             for p in paths:
@@ -165,13 +231,14 @@ def deliver(plan,run,case_file,out,review=None,extra=None):
                     shutil.copyfile(out/p,backup/p)
                 os.replace(stage/p,out/p)
                 installed.append(p)
-            ensure(check(case_file,out)==verification,"delivery changed during handoff")
+            ensure(verify(out)==verification and load(out/"result.json")==delivered and
+                   all(sha(out/p)==h for _,p,h in files),"delivery changed during handoff")
         except Exception:
             for p in reversed(installed):
                 if p in targets:os.replace(backup/p,out/p)
                 else:(out/p).unlink(missing_ok=True)
             raise
-    return dict(status=result["status"],verified=verification,exceptions=len(result["exceptions"]))
+    return response
 
 
 if __name__=="__main__":
@@ -183,10 +250,8 @@ if __name__=="__main__":
     parser.add_argument("--review",type=Path)
     parser.add_argument("--extra",type=Path)
     args=parser.parse_args()
-    if args.case is None and args.output is None:
-        res=summary(inspect(args.plan,args.run))
-    elif args.case is None or args.output is None:
-        parser.error("provide both CASE and OUTPUT, or neither for diagnostics")
+    if args.output is None:
+        res=summary(inspect(args.plan,args.run,args.case))
     else:
         res=deliver(args.plan,args.run,args.case,args.output,
                     load(args.review) if args.review else {},load(args.extra) if args.extra else {})

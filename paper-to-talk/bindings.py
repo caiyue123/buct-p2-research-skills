@@ -2,7 +2,7 @@
 from collections import defaultdict
 from decimal import Decimal, DecimalException
 import re
-from evidence import clean, dec, axis, NUM, VAL, unit
+from evidence import clean, dec, axis, NUM, numeric_fields, unit
 
 ID=re.compile(r'(?<![a-zA-Z0-9_])([a-zA-Z][a-zA-Z_-]{2,35})((?:19|20)\d{2})(?![a-zA-Z0-9_])')
 SCOPE=re.compile(r'数据集|测试集|验证集|开发集|训练集|\b(?:data\s*sets?|benchmarks?|development|training|validation|tests?)\b',re.I)
@@ -192,7 +192,7 @@ def repeated_metrics(sources,fields,log):
         quote=' '.join(src['quote'].split())
         if not quote.startswith(prefix):continue
         if lead and re.search(r"\d\s*[%％]\s*$",prefix):lead-=1
-        nums=VAL.findall(quote[len(prefix):])
+        nums=numeric_fields(quote[len(prefix):])
         suspect=[]
         for c in src['columns']:
             idx=c['index']
@@ -206,6 +206,8 @@ def repeated_metrics(sources,fields,log):
                 leading_fields=lead,columns=suspect,reason="Check the original header and recount numeric fields AFTER the prefix.")
 
 def check_bindings(page,slide,fields,facts,log):
+    from scope_guard import check_scope
+    check_scope(page,slide,fields,log)
     fields=[(s,t) for s,t in fields if s!="claim"]
     for sh in slide["shapes"]:
         if sh.get("table"):

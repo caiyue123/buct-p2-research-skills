@@ -9,20 +9,31 @@ VAL=re.compile(r"(?<![A-Za-z0-9_.])("+NUM+r")(?!\d)")
 PAIR=re.compile(r"(?:^|[;；。！？\n,，]|\.\s+)\s*([^;；。！？\n:：=,，]{1,66}?)\s*(?:[:：=]|为|是|\bis\b|\bwas\b)\s*("+NUM+r")\s*(%|％|‰|°C|[A-Za-zµμ]+(?:/[A-Za-zµμ]+)?)?",re.I)
 ERRATA=re.compile(r"\b(corrigendum|erratum|correction to|corrected (?:value|from|to)|revised value)\b|勘误|更正为|更正声明",re.I)
 
+# Equal-width OCR substitutions only. Keep subscripts, exponents, decimal
+# precision, signs and the original source quotations intact.
+_WIDTH={ord(c):ord(c)-0xfee0 for c in '０１２３４５６７８９．＋－％／' +
+        ''.join(chr(n) for n in (*range(0xff21,0xff3b), *range(0xff41,0xff5b)))}
+def numeric_text(s):
+    return str(s).translate(_WIDTH)
+
+def numeric_fields(s):
+    return VAL.findall(numeric_text(s))
+
 def dec(x):
-    return Decimal(str(x).replace(",","").replace("−","-"))
+    return Decimal(numeric_text(x).replace(",","").replace("−","-"))
 
 def clean(s):
     return " ".join(str(s).casefold().split())
 
 def unit(u):
-    return (u or "").replace("％","%").replace("μ","µ").strip()
+    return numeric_text(u or "").replace("℃","°C").replace("μ","µ").strip()
 
 def axis(s):
     m=re.search(r"[（(]([^()（）]+)[）)]\s*$",s)
     return unit(m[1]) if m else ""
 
 def pairs(text):
+    text=numeric_text(text).replace("℃","°C")
     for m in PAIR.finditer(text):
         if re.match(r"\s*(±|\+/-)",text[m.end():]):continue
         yield clean(re.split(r"\.\s+",m[1])[-1]),dec(m[2]),unit(m[3])
@@ -42,7 +53,7 @@ def source_data(page):
             if not txt.startswith(row) or not row.strip() or not a.get("columns"):
                 problems.append(("row_locator",quote))
                 continue
-            nums=list(VAL.finditer(txt[len(row):]))
+            nums=list(VAL.finditer(numeric_text(txt[len(row):])))
             for col in a["columns"]:
                 ix=col["index"]
                 if type(ix)!=int or not 1<=ix<=len(nums):
@@ -267,6 +278,8 @@ def inspect_page(page,slide,base=None,cache=None,docs=None):
     from claims import verify_claims
     from originals import check_pictures
     from science import dispersion,table_context
+    from compare_facts import check_comparison
+    check_comparison(page,slide,log)
     table_context(page,slide,base,docs,log)
     dispersion(page,base,docs,log)
     measurements(page,slide,text_fields,log)
@@ -309,6 +322,12 @@ def figure_review(item,sources):
     def normalized(values):
         return {v.replace("(","").replace(")","") for v in values}
     quotes=[a["quote"] for a in sources if (a["file"],a["page"])==(item["file"],item["page"])]
+    if item.get('equation_number'):
+        here=' '.join(quotes)
+        issues=[]
+        if clean(item["condition"]) not in clean(here):issues.append("check equation context against physical page")
+        if str(item['equation_number']) not in here:issues.append('visually check equation number and source page')
+        return issues
     matched=[t for t in quotes if normalized(ids(item["figure_id"])) & normalized(caption_ids(t))]
     issues=[]
     if not matched:

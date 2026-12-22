@@ -1,23 +1,31 @@
 """Optional authoring helpers. All page content comes from the current case."""
 from pathlib import Path
-import re, math, argparse, unicodedata, logging
+import re, argparse, logging
+from pageflow import clear,lines,arrange,measure
 from copy import deepcopy
 from pptx import Presentation
 from pptx.enum.shapes import PP_PLACEHOLDER
 from deck import norm,box,ensure,extract,save,make,inventory
-from evidence import VAL,dec
+from evidence import numeric_fields,dec
 from slide_guard import protected
 
 def scan(paper, template, out):
     out=Path(out)
     out.mkdir(exist_ok=False,parents=True)
     document=extract(Path(paper))
+    from scope_guard import definition_pairs
+    linked=definition_pairs(document)
+    save(out/'definitions.json',linked)
+    if linked:
+        print('Check both the group rule and how its input is measured. Read definitions.json before drafting.')
+        for row in linked[:3]:print(row['term'],row['classification'],row['method'])
     ppt=Presentation(str(template))
+    from presave import automatic_numbers
     layouts=[]
     for mi,m in enumerate(ppt.slide_masters):
         for li,l in enumerate(m.slide_layouts):
             sl=ppt.slides.add_slide(l)
-            layouts.append(dict(master=mi,layout=li,name=l.name,
+            layouts.append(dict(master=mi,layout=li,name=l.name,auto_numbers=automatic_numbers(sl),
                 slots=[(s.placeholder_format.idx,str(s.placeholder_format.type),box(s)) for s in sl.placeholders],
                 fixed=protected(sl,ppt.slide_width,ppt.slide_height)))
     cues=r"(?i)^(?:(?:fig(?:ure)?\.?|table|tab\.?|图|表)\s*[s\dIVX]+|(?:[0-9.]+\s+)?(?:abstract|introduction|methods?|results?|discussion|limitations?|conclusions?|summary|摘要|结果|讨论|结论|局限))"
@@ -28,20 +36,17 @@ def scan(paper, template, out):
         if re.match(cues,x)][:14]) for i,t in enumerate(document,1)]))
     print('Open index.json and physical-page text files. Check order, headings, tables and figures against source renders.')
 
-def measure(s):
-    return sum(1.02 if unicodedata.east_asian_width(c) in 'WFA' else .34 if c.isspace() else .64 for c in s)
-
 def fit(s,w,h,pt,minimum):
+    """Optional manual size probe. Automatic flow keeps all configured sizes."""
     for size in range(pt,minimum-1,-1):
-        lines=sum(max(1,math.ceil(measure(line)*size/(w*69))) for line in s.splitlines())
-        if lines*size*1.32<=h*72:return size
-    print('Review text fit, shorten or resize:',s[:45])
-    return minimum
+        if lines(s,w,size)*size*1.47<=h*72:return size
+    raise ValueError(f'cannot fit at {minimum} pt: {s[:45]}')
 
 class Book:
     def __init__(self,paper,template,case_id,audience,*,layout,master=0,font=None,
-                 accent='006967',ink='132E43',muted='345264',area=None,title_slot=0,title_color=None,
-                 title_pt=27,body_pt=18,footer_pt=12):
+                 accent='006967',ink='132E43',muted='345264',area=None,title_slot='auto',title_color=None,
+                 title_pt=27,body_pt=18,footer_pt=12,case_file=None,keep_clear=()):
+        self.case_file=Path(case_file).resolve() if case_file else None
         self.path=Path(paper).resolve()
         self.template=Path(template).resolve()
         self.case_id,self.audience=case_id,audience
@@ -49,22 +54,27 @@ class Book:
         self.pages=[]
         self.layout,self.master=layout,master
         self.font,self.accent,self.ink,self.muted=font,accent,ink,muted
-        self.title_slot=title_slot
         self.title_color=title_color
         self.title_pt,self.body_pt,self.footer_pt=title_pt,body_pt,footer_pt
         p=Presentation(str(template))
         self.size=w,h=p.slide_width.inches,p.slide_height.inches
-        l=p.slide_masters[master].slide_layouts[layout]
-        sample=p.slides.add_slide(l)
-        zones=protected(sample,p.slide_width,p.slide_height)
+        ensure(0<=master<len(p.slide_masters) and 0<=layout<len(p.slide_masters[master].slide_layouts),'unknown master or layout')
+        ensure(title_pt>=20 and body_pt>=15 and footer_pt>=11,'check sizes against brief, suggested minima 20/15/11 pt')
+        sample=p.slides.add_slide(p.slide_masters[master].slide_layouts[layout])
+        self.keep_clear=list(keep_clear)
+        self.zones=protected(sample,p.slide_width,p.slide_height)+self.keep_clear
+        slots={s.placeholder_format.idx:box(s) for s in sample.placeholders
+               if s.placeholder_format.type in (PP_PLACEHOLDER.TITLE,PP_PLACEHOLDER.CENTER_TITLE) and box(s)}
+        if title_slot=='auto':
+            title_slot=next(iter(slots),None)
+        self.title_slot=title_slot
         if title_slot is not None:
-            slots=[s for s in sample.placeholders if s.placeholder_format.idx==title_slot]
-            ensure(slots and box(slots[0]),'choose an available title slot or use title_slot=None on a blank layout')
-            self.title_box=box(slots[0])
-        else:self.title_box=[.053*w,.065*h,.894*w,.124*h]
-        top=max(.205*h,self.title_box[1]+self.title_box[3]+.11)
-        bottom=min([h*.94]+[z['box'][1]-.11 for z in zones if z['box'][1]>=.72*h])
-        self.area=area or [.055*w,top,.89*w,bottom-top]
+            ensure(title_slot in slots,'choose a real title slot or title_slot=None')
+            self.title_box=slots[title_slot]
+        else:
+            self.title_box=[.05*w,.044*h,.9*w,max(.10*h,title_pt*1.51/72)]
+        top=self.title_box[1]+self.title_box[3]+.17
+        self.area=area or [.045*w,top,.91*w,h*.963-top]
         x,y,u,v=self.area
         ensure(min(x,y)>=0 and min(u,v)>0 and x+u<=w+.001 and y+v<=h+.001,'invalid body area')
 
@@ -92,7 +102,7 @@ class Book:
         r=self.ref(n,excerpt,which=which)
         quote=r['quote']
         ensure(quote.startswith(prefix) and prefix and columns,'row prefix or columns missing: '+quote)
-        hits=VAL.findall(quote[len(prefix):])
+        hits=numeric_fields(quote[len(prefix):])
         ensure(all(type(i)==int and 1<=i<=len(hits) for i,_,_ in columns),f'check row {quote}, tokens={hits}')
         return dict(r,row=prefix,label=label,columns=[dict(index=i,metric=m,unit=u) for i,m,u in columns])
 
@@ -101,7 +111,7 @@ class Book:
         vals={}
         for r in rows:
             if not r.get('columns'):continue
-            tokens=VAL.findall(r['quote'][len(r['row']):])
+            tokens=numeric_fields(r['quote'][len(r['row']):])
             for c in r['columns']:
                 key=(r['label'],c['metric'])
                 ensure(key not in vals,'ambiguous row label and metric: '+repr(key))
@@ -134,64 +144,78 @@ class Book:
             clip_pt=rect,condition=condition,retain=retain)
 
     def slide(self,title,notes,refs,credit,blocks,*,exhibit=None,side='left',fraction=.56,seconds=36,**metadata):
-        """blocks are (heading, text) pairs. A blank heading gives a plain paragraph."""
+        """blocks accepts a heading-to-text dict or a sequence of paragraphs and (heading, text) pairs."""
         refs=list(refs)
         vals=self.values(refs)
         def sub(s):
             return re.sub(r'\{\{([^|{}]+)\|([^|{}]+)\}\}',lambda m:vals[m[1],m[2]][0],s)
         title,notes,credit=map(sub,(title,notes,credit))
-        blocks=[(sub(a),sub(b)) for a,b in blocks]
+        if isinstance(blocks,str):blocks=[blocks]
+        if isinstance(blocks,dict):blocks=blocks.items()
+        pairs=[('',t) if isinstance(t,str) else t for t in blocks]
+        blocks=[(sub(a),sub(b)) for a,b in pairs]
+        ensure(blocks and all(a or b for a,b in blocks),'supply headings or paragraphs')
+        extra=list(metadata.pop('keep_clear',[]))
+        if extra or self.keep_clear:metadata['keep_clear']=self.keep_clear+extra
+        zones=self.zones+extra
+        x,y,w,h=self.title_box
+        ensure(min(x,y)>=-.01 and min(w,h)>0 and x+w<=self.size[0]+.01 and y+h<=self.size[1]+.01,'title outside slide')
+        choices=clear(self.title_box,zones)
+        slotted=self.title_slot is not None
+        headbox=next((r for r in choices if lines(title,r[2]-(.20 if slotted else 0),self.title_pt)
+                      *self.title_pt*1.4/72<=r[3]-(.08 if slotted else 0)),None)
+        ensure(headbox and (not slotted or all(abs(a-b)<1e-5 for a,b in zip(headbox,self.title_box))),
+               f'check title slot, protected marks and title length at {self.title_pt} pt: {title}')
+
         def text(r,s,pt,bold=False,color=None,name=None,align='left'):
             style=dict(bold=bold,color=color or self.ink,flush=True,leading=1.09,after=0,align=align)
             if self.font:style['font']=self.font
             item=dict(kind='text',box=r,text=s,pt=pt,style=style)
             if name:item['name']=name
             return item
-        head=text(self.title_box,title,self.title_pt,True,self.title_color)
-        head['pt']=fit(title,self.title_box[2]-.21,self.title_box[3]-.05,self.title_pt,20)
+        pt=self.title_pt
+        if getattr(self,'auto_heading',False) and not slotted and '\n' not in title:
+            # Only a default, unslotted title on our own generated canvas can change size.
+            from typeflow import latin_heading,wide_bold
+            if latin_heading(title):
+                recommendation=int(headbox[2]*71/wide_bold(title))
+                pt=min(pt,max(26,self.body_pt+5,recommendation))
+                if pt<self.title_pt:print('Allowing for bold font substitution on slide',len(self.pages)+1,'at',pt,'pt')
+                if pt>recommendation:print('Check long heading in the final renderer; consider shorter wording:',title)
+        head=text(headbox,title,pt,True,self.title_color,name="Title")
+        head['style']['leading']=1.0
         if self.title_slot is not None:
             head.pop('box')
             head['slot']=self.title_slot
             if not self.title_color:head['style'].pop('color')
             head['style'].pop('align')
             head['style'].pop('flush')
-        else:
-            head['style']['align']='left'
         items=[head]
-        x,y,w,h=self.area
-        footer=[x,y+h-.34,w,.34]
-        h-=.60
-        ensure(h>=1.4 and blocks and all(a or b for a,b in blocks),'increase usable area or supply text')
-        if exhibit:
-            ensure(side in ('left','right','top') and .25<=fraction<=.77,'invalid exhibit split')
-            exhibit=deepcopy(exhibit)
-            if side=='top':
-                eh=h*fraction
-                exhibit['box']=[x,y,w,eh]
-                y+=eh+.22
-                h-=eh+.22
-            else:
-                ew=w*fraction
-                exhibit['box']=[x if side=='left' else x+w-ew,y,ew,h]
-                if side=='left':x+=ew+.35
-                w-=ew+.35
-            items.append(exhibit)
-        step=h/len(blocks)
-        for i,(label,body) in enumerate(blocks):
-            b=y+step*i
-            if label:
-                lh=min(.58,step*.44) if body else step-.05
-                r=[x,b,w,lh]
-                items.append(text(r,label,fit(label,w,lh,self.body_pt+3,15),True,self.accent))
-                b+=lh+.055
-            if body:
-                ht=y+(i+1)*step-b-.09
-                ensure(ht>.24,'too many blocks for area')
-                items.append(text([x,b,w,ht],body,fit(body,w,ht,self.body_pt,15)))
         pages=sorted({r['page'] for r in refs})
         footer_text=credit+"   ·   PDF p. "+", ".join(map(str,pages))
-        items.append(text(footer,footer_text,fit(footer_text,w=footer[2],h=.34,pt=self.footer_pt,minimum=11),
-                          color=self.muted,name='citation'))
+        if getattr(self,"occasion",None):
+            footer_text=self.credit(credit,pages)
+        areas=clear(self.area,zones+[dict(box=headbox)])
+        mode=metadata.get('arrangement',metadata.get('role',''))
+        if getattr(self,"occasion",None):
+            from composition import compose
+            figure,parts,footer=compose(areas,blocks,self.body_pt,footer_text,self.footer_pt,exhibit,side,fraction,
+                                        mode,self.lang,font=self.font,
+                                          setup=metadata.get('setup_note',{}).get('text'))
+        else:
+            figure,parts,footer=arrange(areas,blocks,self.body_pt,footer_text,self.footer_pt,exhibit,side,fraction)
+        if exhibit:
+            ensure('slot' not in exhibit,'for a fixed exhibit slot, edit the plan directly')
+            items.append(dict(deepcopy(exhibit),box=figure))
+        for rect,s,pt,bold in parts:
+            if getattr(self,'occasion',None) and getattr(self,'balance',True):
+                from typeflow import balance
+                s=balance(s,rect,pt,self.font,bold,protected=getattr(self,'brief',{}).get('terms') or ())
+            align='center' if mode=='sequence' and not bold else 'left'
+            items.append(text(rect,s,pt,bold,self.accent if bold else self.ink,align=align))
+        if metadata.get('setup_note') and getattr(self,'occasion',None):
+            items[-1]['name']='Setup'
+        items.append(text(footer,footer_text,self.footer_pt,color=self.muted,name='citation'))
         page=dict(master=self.master,layout=self.layout,claim=title,notes=notes,sources=refs,items=items,
                   seconds=seconds,must_show=[title],**metadata)
         self.pages.append(page)
@@ -215,6 +239,11 @@ class Book:
         q=dict(mode='build',case_id=self.case_id,template=rel(self.template),count=len(pages),
             audience=self.audience,pages=pages,seconds=sum(p['seconds'] for p in pages),
             duration_mode='limit' if limit else 'target')
+        if self.case_file:q['case_file']=rel(self.case_file)
+        if getattr(self,"occasion",None):
+            from projection import apply_ends
+            q["brief"]=self.brief
+            apply_ends(pages,self.brief)
         save(path,q)
         ppt=make(path,run)
         save(run/'numbers.json',anchors.check(path,ppt))

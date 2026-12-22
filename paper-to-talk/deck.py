@@ -6,6 +6,8 @@ import re
 import math
 import io
 import json
+import unicodedata
+from threading import Lock
 from zipfile import ZipFile
 from collections import Counter
 from copy import deepcopy
@@ -105,19 +107,76 @@ def inventory(path):
                 layouts=layouts,pages=pages,template_parts=master(path))
 
 
-def extract(path):
-    if path.suffix.lower()==".pdf":
+_EXTRACT_LIMIT=16*1024*1024
+_EXTRACT_CACHE={}
+_EXTRACT_LOCK=Lock()
+
+
+def _read_pdf(path,data):
+    try:
+        from pypdf import PdfReader
+    except ImportError:
         try:
-            from pypdf import PdfReader
+            import pymupdf as fitz
         except ImportError:
-            try:
-                import pymupdf as fitz
-            except ImportError:
-                import fitz
-            with fitz.open(path) as doc:
-                return [page.get_text() for page in doc]
-        return [p.extract_text() or "" for p in PdfReader(path).pages]
-    return [path.read_text(encoding="utf-8-sig")]
+            import fitz
+        with (fitz.open(path) if data is None else fitz.open(stream=data,filetype="pdf")) as doc:
+            return [page.get_text() for page in doc]
+    return [p.extract_text() or "" for p in PdfReader(path if data is None else io.BytesIO(data)).pages]
+
+
+def extract(path):
+    """Cache only bounded, immutable text. Hash and parse the same snapshot on every miss."""
+    path=Path(path)
+    fmt=path.suffix.lower()
+    if path.stat().st_size>_EXTRACT_LIMIT:
+        return _read_pdf(path,None) if fmt==".pdf" else path.read_text(encoding="utf-8-sig").split("\f")
+    data=path.read_bytes()
+    key=(fmt,hashlib.sha256(data).digest())
+    with _EXTRACT_LOCK:
+        cached=_EXTRACT_CACHE.get(key)
+    if cached is not None:return list(cached)
+    if fmt==".pdf":
+        pages=_read_pdf(path,data)
+    else:
+        with io.TextIOWrapper(io.BytesIO(data),encoding="utf-8-sig") as f:
+            pages=f.read().split("\f")
+    if len(data)<=_EXTRACT_LIMIT and len(pages)<=512 and sum(map(len,pages))<=1_000_000:
+        with _EXTRACT_LOCK:
+            if len(_EXTRACT_CACHE)>=4 and key not in _EXTRACT_CACHE:
+                del _EXTRACT_CACHE[next(iter(_EXTRACT_CACHE))]
+            _EXTRACT_CACHE[key]=tuple(pages)
+    return pages
+
+
+_FIGURE=re.compile(r"(?:(?<![a-z0-9_])fig(?:ure)?\.?|图)\s*(s?\d+(?:\.\d+)*)"
+                   r"(?:\s*\(\s*([a-z])\s*\)|([a-z]))?(?![a-z0-9_]|\.\d|\s*\(\s*[a-z]\s*\))")
+
+
+def visible_figure(item,shapes):
+    """A visible figure identifier is a locator, never proof that the crop is correct."""
+    def clean(s):return unicodedata.normalize("NFKC",s).strip().casefold()
+    def parts(m):return m[1],m[2] or m[3]
+    label=clean(item["figure_id"])
+    if item.get('equation_number'):
+        num=re.escape(clean(item['equation_number']))
+        pattern=r'(?i)(?:公式|式|eq\.?|equation)\s*\(?\s*'+num+r'(?![\w.])'
+        return any(re.search(pattern,clean(s.get('text',''))) for s in shapes)
+    match=_FIGURE.fullmatch(label)
+    if not match:return False
+    number,panel=parts(match)
+    # A panel crop can cite the caption of its parent figure. Do not treat
+    # different panels, figure 10 and figure 1, or a table as interchangeable.
+    panels={panel} if panel else set()
+    for word in item.get("retain",[]):
+        m=re.fullmatch(r"\(\s*([a-z])\s*\)",clean(word))
+        if m:panels.add(m[1])
+    m=re.match(r"\(\s*([a-z])\s*\)",clean(item.get("condition","")))
+    if m:panels.add(m[1])
+    if len(panels)>1:return False
+    wanted=(number,next(iter(panels),None))
+    return any(parts(m)==wanted for s in shapes
+               for m in _FIGURE.finditer(clean(s.get("text",""))))
 
 
 def evidence(plan,base):
@@ -202,7 +261,9 @@ def add(slide,item,base,zones=()):
                 a,b=im.size
             mult=min(w/a,h/b)
             ww,hh=round(a*mult),round(b*mult)
-            s=slide.shapes.add_picture(io.BytesIO(raw),x+(w-ww)//2,y+(h-hh)//2,ww,hh)
+            inset=(w-ww)//2
+            if item.get('snap_near_left') and 0<inset<=Pt(8):inset=0
+            s=slide.shapes.add_picture(io.BytesIO(raw),x+inset,y+(h-hh)//2,ww,hh)
         elif kind=="table":
             rows=item["rows"]
             ensure(rows and rows[0] and all(len(r)==len(rows[0]) for r in rows),"bad table")
@@ -256,6 +317,9 @@ def add(slide,item,base,zones=()):
             if "unit" in item:
                 s.chart.value_axis.has_title=True
                 s.chart.value_axis.axis_title.text_frame.text=item["unit"]
+            if item.get('ranges'):
+                from projection import style_ranges
+                style_ranges(s.chart,item['ranges'])
         else:
             raise ValueError("unsupported object "+kind)
     if kind=="text" and "slot" in item and "pt" in item:
@@ -264,20 +328,28 @@ def add(slide,item,base,zones=()):
     if kind=="table" and item.get("table_style"):
         style_table(s,item,w,h)
     if kind=="text" and item.get("style"):
-        style_text(s,item["style"])
+        style_text(s,item["style"],item.get("pt"))
     if "name" in item:
         s.name=item["name"]
+    if kind=="table" and (item.get("table_style") or {}).get("percent_bars"):
+        from projection import mark
+        mark(s,item["table_style"])
     return s
 
 
 
-def style_text(shape,style):
+def style_text(shape,style,pt=None):
     from pptx.dml.color import RGBColor
     from pptx.enum.text import PP_ALIGN
     tf=shape.text_frame
+    from pptx.enum.text import MSO_AUTO_SIZE
+    tf.auto_size=MSO_AUTO_SIZE.NONE
     tf.word_wrap=True
     if style.get("flush"):
         tf.margin_left=tf.margin_right=tf.margin_top=tf.margin_bottom=0
+        # PowerPoint can paint a trailing space beyond a flush right paragraph.
+        if style.get("align","").lower()=="right" and shape.width:
+            tf.margin_right=Pt(min(.32*max(11,float(pt or 12)),.16*shape.width.pt))
     for p in tf.paragraphs:
         if "align" in style:p.alignment=getattr(PP_ALIGN,style["align"].upper())
         if "after" in style:p.space_after=Pt(style["after"])
@@ -305,19 +377,25 @@ def style_table(shape,item,w,h):
             c.width=int(w*widths[i]/sum(widths))
     for i,row in enumerate(shape.table.rows):
         for j,cell in enumerate(row.cells):
-            highlight=i and i in st.get("highlight",[])
+            highlight=i and (i in st.get("highlight",[]) or [i,j] in st.get("focus",[]))
             cell.fill.solid()
             cell.fill.fore_color.rgb=RGBColor.from_string(
-                st.get("head","173A50") if not i else "DAEFE9" if highlight else ("F0F4F7" if i%2 else "F9FAFB"))
+                st.get("head","173A50") if not i else st.get('tint','DAEFE9') if highlight else ("F0F4F7" if i%2 else "F9FAFB"))
             cell.vertical_anchor=MSO_ANCHOR.MIDDLE
             for p in cell.text_frame.paragraphs:
-                p.alignment=PP_ALIGN.CENTER if j else PP_ALIGN.LEFT
+                p.alignment=(PP_ALIGN.RIGHT if st.get("numeric") and j else PP_ALIGN.CENTER if j else PP_ALIGN.LEFT)
                 p.space_after=Pt(0)
                 for r in p.runs:
                     r.font.size=Pt(st.get("pt",16))
                     r.font.bold=bool(not i or highlight)
-                    r.font.color.rgb=RGBColor.from_string("FFFFFF" if not i else "00695F" if highlight else "19354B")
-                    if st.get("font"):r.font.name=st["font"]
+                    r.font.color.rgb=RGBColor.from_string("FFFFFF" if not i else st.get('emphasis','00695F') if highlight else "19354B")
+                    if st.get("font"):
+                        r.font.name=st["font"]
+                        from lxml import etree
+                        pr=r._r.get_or_add_rPr()
+                        east=pr.find(qn("a:ea"))
+                        if east is None:east=etree.SubElement(pr,qn("a:ea"))
+                        east.set("typeface",st["font"])
 
 def fresh(template):
     pres=Presentation(str(template))
@@ -331,6 +409,17 @@ def make(plan_file,out):
     plan=load(plan_file)
     base=plan_file.parent
     ensure(plan["mode"]=="build","paper-to-talk builds new slides from the supplied template")
+    # Explicit paths take precedence. Only autodiscover in a conventional job tree.
+    request=base/plan["case_file"] if plan.get("case_file") else None
+    if request is None:
+        here=base.resolve()
+        if here.is_relative_to(Path("/app/work").resolve()) and Path("/input/case.json").is_file():
+            request=Path("/input/case.json")
+        elif here.name=="work" and (here.parent/"input/case.json").is_file():
+            request=here.parent/"input/case.json"
+    if request is not None:
+        from contract import preflight
+        checked=preflight(plan,base,request.resolve())
     anchors,docs=evidence(plan,base)
     template=base/plan["template"]
     pres=fresh(template)
@@ -340,6 +429,8 @@ def make(plan_file,out):
         slots=[int(t["slot"]) for t in p["items"] if "slot" in t]
         ensure(len(slots)==len(set(slots)),f"duplicate slot on page {i}")
         slide=pres.slides.add_slide(layout)
+        from projection import background
+        background(slide,p,plan.get("brief",{}))
         zones=list(p.get("keep_clear",[]))+slide_guard.protected(slide,pres.slide_width,pres.slide_height)
         changes=[]
         for item in p["items"]:
@@ -350,8 +441,13 @@ def make(plan_file,out):
         slide.notes_slide.notes_text_frame.text=p["notes"]
         edits.append(dict(page=i,changes=changes,keep_clear=zones,notes_changed=True))
     out.mkdir(parents=True,exist_ok=False)
+    if request is not None:save(out/"case-check.json",checked)
     file=out/"presentation.pptx"
     pres.save(str(file))
+    from projection import audit_scale
+    audit_scale(file,plan,out)
+    from projection import audit_ranges
+    audit_ranges(file,plan,out)
     package=slide_guard.package(file)
     save(out/"package-check.json",package)
     actual,expected=inventory(file),inventory(template)
@@ -362,6 +458,14 @@ def make(plan_file,out):
             ensure(val==actual["template_parts"].get(key),"master/layout/theme mismatch")
     issues=workbook_review(Presentation(str(file)))
     plates,tracked,reviews,detail,pacing=[],[],[],[],[]
+    from scope_guard import definition_pairs
+    linked=[]
+    for path,pages in docs.items():
+        for pair in definition_pairs(pages):
+            linked.append(dict(document=path.name,**pair))
+            reviews.append([0,pair["term"],"Check group definition AND measurement inputs in body and notes. See definitions.json",pair])
+    save(out/"definitions.json",linked)
+    if linked:print("Review classification and corresponding measurement in definitions.json before handing off.")
     cache={}
     def overlap(a,b):
         return math.prod(max(0,min(a[j]+a[j+2],b[j]+b[j+2])-max(a[j],b[j])) for j in range(2))
@@ -377,9 +481,10 @@ def make(plan_file,out):
             if item["kind"]!="paper_figure":continue
             ensure(not any(target["crop"]),"additional image crop")
             warnings=figure_review(item,p["sources"])
+            if item.get("visual_labels"):warnings.append("verify visually: "+item["visual_labels"])
             for msg in warnings:
                 reviews.append([n,change["id"],msg,item["figure_id"],item["condition"]])
-            if not any(norm(item["figure_id"]).casefold() in norm(s.get("text","")).casefold() for s in shapes.values()):
+            if not visible_figure(item,shapes.values()):
                 reviews.append([n,change["id"],"figure id in map only, check visible citation rule"])
             plates.append(dict(slide=n,id=change["id"],claim=p["claim"],source_sha256=sha(base/item["file"]),
                         picture_sha256=target["image"],frame=target["box"],figure=item,warnings=warnings))
@@ -398,6 +503,9 @@ def make(plan_file,out):
                 area=overlap(s["box"],z["box"])
                 if area>.001:
                     issues.append([n,s["id"],"protected region",z.get("name","reserved"),round(area,4)])
+        if plan.get('brief'):
+            from rehearsal import verify_lines
+            for trouble in verify_lines(p,slide):issues.append([n,"source alignment",trouble])
         result=inspect_page(p,slide,base,cache,docs)
         correction=errata(p,docs,base)
         if correction:
@@ -407,7 +515,8 @@ def make(plan_file,out):
             tracked.append(dict(slide=n,**t))
             if t["status"] in ("review","conflict"):
                 (issues if t["status"]=="conflict" else reviews).append([n,t["object"],t["test"],t])
-        notes_text=slide["notes"]
+        ensure(norm(slide["notes"])==norm(p["notes"]),f"notes changed on slide {n}")
+        notes_text=p.get("speech",slide["notes"])
         words=len(re.findall(r"[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*",notes_text))
         chars=len(re.findall(r"[\u3400-\u9fff]",notes_text))
         sec=round(60*(words/135+chars/230),1)

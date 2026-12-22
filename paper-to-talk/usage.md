@@ -18,10 +18,10 @@ python -B "$S/verify_result.py" /input/case.json /app/output
 
 ## 可复现的示例
 
-假设同目录 demo.txt 内容为 `甲组：8 N。乙组：12 N。`，template.pptx 第一个母版的版式 1 有标题槽 0 和正文槽 1。以下是示例 plan.json。
+假设同目录 demo.txt 内容为 `甲组载荷为 8 N。乙组载荷为 12 N。`，template.pptx 第一个母版的版式 1 有标题槽 0 和正文槽 1。以下是示例 plan.json。
 
 ```json
-{"mode":"build","template":"template.pptx","case_id":"demo","audience":"组会","count":1,"seconds":15,"pages":[{"layout":1,"seconds":15,"claim":"乙组高于甲组","sources":[{"file":"demo.txt","page":1,"quote":"甲组：8 N。乙组：12 N。"}],"items":[{"kind":"text","slot":0,"text":"乙组高于甲组"},{"kind":"chart","slot":1,"chart":"column","categories":["甲组","乙组"],"series":[["载荷",[8,12]]],"unit":"载荷 (N)","labels":true}],"must_show":["乙组高于甲组"],"notes":"横轴是两个组别，纵轴表示载荷。乙组高于甲组，但这段材料没有给出重复次数，因此只能描述这次比较。"}]}
+{"mode":"build","template":"template.pptx","case_id":"demo","audience":"组会","count":1,"seconds":15,"pages":[{"layout":1,"seconds":15,"claim":"两组试样的载荷","point":"乙组载荷为 12 N，甲组为 8 N。","sources":[{"file":"demo.txt","page":1,"quote":"甲组载荷为 8 N。乙组载荷为 12 N。"}],"items":[{"kind":"text","slot":0,"text":"两组试样的载荷"},{"kind":"chart","slot":1,"chart":"column","categories":["甲组","乙组"],"series":[["载荷",[8,12]]],"unit":"载荷 (N)","labels":true}],"must_show":["两组试样的载荷"],"notes":"乙组载荷为 12 N，甲组为 8 N。没有重复测量记录，暂时无法判断差异是否稳定。"}]}
 ```
 
 示例输出为一页带备注的原生图表、审计记录和实际导出 PDF。首次运行目录不得已存在。inspect 的 master 与 layout 从 0 开始，slot 是占位符 idx，不等于形状 id。PDF 物理页从 1 开始。每页给 claim、sources、notes、seconds、items 和必显文字 must_show。限时而非目标时长用顶层 `"duration_mode":"limit"`。每分钟 135 英文词、230 汉字只作估计，目标模式低于 72% 或超时提示试讲。
@@ -33,7 +33,7 @@ python -B "$S/verify_result.py" /input/case.json /app/output
 - 原始数值表用同一条逐字引文定位行，例如 `{"file":"paper.pdf","page":4,"quote":"Model X 4.5 72.3","row":"Model X","label":"X","columns":[{"index":2,"metric":"准确率","unit":"%"}]}`。row 为该引文前缀，index 是前缀后从 1 起的数值序号，引用文献号也会占位。label 对应图分类或表格第一列，metric 对应系列名或表头去括号单位。同页另引表头与条件，亲自核实列对应和原表舍入。合并行、科学记数、脚注上下标、置信区间与混排提取有歧义时转人工复核。version_policy 记录选历史或更正值的原因。勘误提示不会自动改写论文。
 - `{"kind":"paper_figure","slot":1,"file":"paper.pdf","page":4,"figure_id":"Fig. 2","clip_pt":[45,62,460,310],"retain":["A","B","Load"],"condition":"at room temperature"}`。sources 对应相同文件和物理页，含图号和必要条件的图注原句。clip_pt 为 PDF 左上原点的 x,y,宽,高，单位 pt。216 dpi 等比提取，retain 逐词核对。可见出处用另一个文本对象。图号与引文一致仍需目视检查同页邻图、子图与轴范围。扫描或旋转页可在原图逐一比对后以 image 路径插入，记录限制。
 - 有两条明确来源时可添加页级 `"calculations":[{"from":"甲组","to":"乙组","metric":"载荷","op":"difference","prefix":"载荷增加"}]`。按原始数值复算“载荷增加 4 N”。difference 为后减前，decrease 为前减后，百分数相减用“个百分点”。arrow 核对带末尾单位的“8 → 12 N”，此时省略 prefix。多条同单位式子须人工区分。列名、方向、行别与计算式须按原表确定。
-- 数字未逐字定位时，numbers.json 的 unlocated 保留全部记录。可将页码文本对象命名为 page_number、出处命名为 citation，程序单列待核对。recomputed 仅表示指定算式匹配，value_and_unit_in_mapped_source 只表示值与单位出现于映射，均不证明语义或组别正确。unresolved 仍需查原文，图中数字按图另查。
+- 数字未逐字定位时，numbers.json 的 unlocated 保留全部记录。可将页码文本对象命名为 page_number、出处命名为 citation，程序单列待核对。recomputed 仅表示指定算式匹配，value_and_unit_in_mapped_source 只表示值与单位出现于映射，均不证明语义或组别正确。unresolved 仍需查原文，图中数字按图另查。索引时统一全角数字、拉丁字母和摄氏度写法，保留原始引文、正负号、上下标和小数位。locations 仅指在引用页出现，in_cited_passage 进一步列出引文内的命中。值与单位相同也可能属于另一组。
 - 每次修改后重建。proof 的 --export 需要可用 LibreOffice，在导出当次写 export-link.json。使用其他引擎时省略 --export，要求导出器以新文件生成 presentation.pdf，在操作前后校验源稿不变，同时写 pptx_sha256、pdf_sha256、renderer。没有同次记录时提示未证实，禁止事后为任意文件补造记录。验收前保持 result-draft.json 为 partial。对规定字段逐项转写，最终检查未验证的嵌套值、PDF 可读性和截图中的字。
 
 ## 取证与复算
