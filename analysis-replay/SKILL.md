@@ -1,50 +1,46 @@
 ---
 name: analysis-replay
-description: "按科研工单把 CSV、SQLite 数据核对、清洗、统计、制图和中文报告串成可复跑流程。适用于多份来源按键核查、按交付约定回填结果、接手旧分析及更正后重算。"
+description: "多步骤科研数据分析。读取真实表格、数据字典和 SQLite，按样本核对两份来源、清洗、统计检验、制图、撰写报告，追踪冲突对结论的影响，交付能换数据复跑的代码与证据。适合实验记录、统计复核和接管旧分析。"
 ---
 
 # 多步骤科研数据分析
 
-先读实际任务、数据字典和输出约定。确认独立观测单位、目标总体、原始标识、缺失码、单位、分组顺序和主问题。查表头、样本、版本与 SQL 表结构。按工单确定权威来源，不把镜像叠加成新样本。
+读真实任务、字典和原表。先确定样本键、组别顺序、单位、筛选、缺失码、重复处理和需要交付的文件。特别核对原表和数据库是同一批记录的不同版本、补充资料，还是不同批次。不得用记忆值、同名示例数据或预制答案替代输入。
 
-## 先选最短的可行路径
+## 优先跑通原始数据
 
-需要读 CSV 或 SQLite、作图、中文报告和可移交入口时，先看 [plan.md](plan.md) 和 [delivery.md](delivery.md)。常规工单只需按实际数据编写 plan 和 binding 两个字典。平铺输入下用下面的调用可一次生成 result.json、按列投影的 rows.csv、figure.png、report.md、复核明细、代码和 solve.py。目录参数用 pathlib.Path，输出选新目录。先确认工单允许额外文件。
+S 表示本文件所在目录。Harbor 通常将它放在 /skills/weekly-skill。读 /input/task.md 和 /input/case.json，使用 /app/work，交付到 /app/output。常见工单先用一份计划生成可读初稿。程序生成中文报告、图、逐行账本、结果与可移交的 solve.py。使用新目录调试，最终用核实过的计划生成交付。
 
-```python
-# 导入本文件同级模块。skill_dir 为技能路径，src 下含 case.json 和原始文件。
-import sys
-sys.path.insert(0, str(skill_dir))
-from run import deliver
-deliver(plan, binding, src, dest, work)
-```
+~~~sh
+python -B S/run.py inspect INPUT
+python -B S/run.py run plan.json INPUT OUTPUT WORK
+python -B S/run.py check OUTPUT INPUT
+~~~
 
-- plan 中 mirror 用于独立快照逐键核对，append 连接可空附注，include_groups 限定范围，interpretation 填写经核查的解释和局限。成品会报告核查范围、样本流向、统计量、冲突及软件版本。
-- binding 中 fields 按实际合同嵌套。columns 可将 `raw.列名` 投影为指定表头。先看[字段对应表](delivery.md)。不要写死可能随输入变化的样本量、冲突名单或结论。
-- 输出中的 solve.py 是独立复跑入口。保留整套依赖即可在新路径以同样布局更换输入。自写特殊报告时，SQLite 版本用 `sqlite3.sqlite_version` 直接取字符串，不能加括号。Python 版本才用 `platform.python_version()`。自写入口与底稿要一并迁移验证。
+模拟独立试样的 plan.json 如下，按实物更换列名和依据。差值一律为 order 第一组减第二组。用 include 明确选择部分组。
 
-## 从命令行运行
+~~~json
+{"input":"measure.csv","key":"id","group":"arm","order":["A","B"],"y":"load","unit":"N","method":"welch","source":"字段说明第 2 节，载荷列","design":"每个编号是一份独立试样","limitations":"结论限本批试样","missing":{"load":[-99]}}
+~~~
 
-1. 按 [计划示例](plan.md) 写 plan.json。Python 3.10+，依赖 NumPy、SciPy 1.11+、Matplotlib 3.6+ 和 Pillow，PDF 可选 PyMuPDF。路径按实际安装调整。
-2. 对照工单逐个列出必交值与文件，若要求 result.json，优先按 [交付映射](delivery.md) 把字段绑定到结果、观测表或文件。无需它时，省略 --case 和 --bind。仅导出默认文件时 results.json 是统计底稿。
-3. 从当前计划生成成品。指定新的导出目录，保留 work1 可断点续跑。在 Python 中也可直接用 `from run import deliver` 和 `deliver(plan, binding, src, dest, work)` 生成含 solve.py 的成品，见[接口说明](delivery.md)。
+## 选择计划字段
 
-```sh
-python -B /skills/weekly-skill/run.py plan.json work1 --export delivery --case /input/case.json --bind bind.json --portable
-python -B /skills/weekly-skill/verify_result.py /input/case.json delivery
-```
+| 问题 | 最少需要改什么 |
+|---|---|
+| 多组均值 | method 填 anova 或 welch_anova。若指定全部两两 Welch 与 Holm，加 `"pairwise":true,"alpha":0.01` 等实际阈值，组对用 `$pairwise` |
+| 两个连续变量 | 去掉 group 和 order。指定 x、xunit、y、unit。按问题选 spearman、pearson 或 linear，拟合会附残差图及逐点诊断 |
+| 只取某时点 | `"where":{"day":[28]}` 按数值核对，`["028"]` 按文本。按条件取样前先核对全表 |
+| 两份对应记录 | mirror 指定另一文件、键和字段。单位换算用 scale 和 atol。额外测量列可显式给 type 为 number。只有字典明确才指定 authority 为 primary |
+| 关联可选资料 | 以名册为主，筛选辅助表的条件放入 LEFT JOIN 的 ON 中。population 查名册并核对键和频次。纳入后标签缺失可取 `$blanks.label` |
 
-平铺输入且工单要求 `python -B solve.py INPUT OUTPUT WORK` 时保留 `--portable`。其余情况省略，或按交付映射自备入口。示例路径 `/skills/weekly-skill/` 应替换为本文件所在目录。
+交付字段可直接用 `"fields":{"estimate":"$test","used":"$n"},"columns":{"sample":"id","value":"y"},"files":{"rows":"data/units.csv","figure":"chart.png","report":"analysis.md"}`。按实际要求调整，原 case_id 自动保留。具体见以下短例。
 
-4. 回读最终文件，抽查原始读数到样本、分母、差值方向、单位、p 值、图上的点和报告表述。检查实际图像和标注。按研究背景补充解释、局限和来源，完成工单的其他产物。换一个路径复跑。字段映射由分析者决定，结构检查通过不能证明选列和研究设计正确。
+- [按原工单适配](recipes.md)含可直接调用的 Python 入口、交付字段、配对宽表、复测、多终点、同批次双来源和单位换算。对照 output_contract 逐项检查。若调用方要求另写入口，在入口里调用 run.run 即可。
+- [完整小例与取数](guide.md)涵盖 CSV、Excel、JSON、SQLite、主键、缺测、只读查询与恢复。主表和镜像不叠加。无优先依据时保留争议并给出可支持的部分。
+- [方法与边界](methods.md)涵盖描述、独立或配对检验、方差分析、相关、回归、多重比较和敏感性。按照设计与工单选方法，不能从显著性反推清洗规则。缺乏依据时先给描述。
 
-## 按需求选用
+## 交付前
 
-- **清洗与关联**　数值缺失码用 JSON 数字。先识别原单位下的缺失码再换算。用 [来源核验](source.md) 检查规则命中、独立清单、复合键与对应读数。两个独立文件用 [镜像与交付示例](delivery.md)。缺乏覆盖依据时明确范围，只有任务要求且无法证明全量才报告相应缺口。
-- **统计与解释**　方法和权重由设计决定。不要把技术复测当独立样本，未拒绝不代表等效。配对、整对剔除、零阈值与逐一删除见 [计划示例](plan.md)。复杂设计或定制图形可另写入口，只复用合适模块。独立单元到数值的两个字典可用 `from contrasts import compare` 后调用 `compare(first,second,paired=True)`，方向为首组减次组。
-- **旧分析与数据修订**　缺少签收证据、分层汇总、配对或多重校正见 [设计复核](review.md)。需要保留已有程序、处理更正单或恢复失败步骤时见 [接管与复用](handoff.md)。更正有精确绝对阈值时，从十进制原文逐级精确汇总。每次重新核查共同依赖的结论。
-- **中断**　检查 work1/current.json 中的 stage、error 和 recovery，查看 history/ 及每步摘要。纠正原因后用同一专用工作区重试。仅完整流程可原子导出。若要求阶段性交付，另存已核实的部分证据及缺口，勿用旧成品填补空缺。
+逐项核实结果要求，打开 result.json、report.md 和图，检查分母、单位、方向、图点、区间与术语。查看 flow.csv 和 ledger.csv，用 `python -B S/run.py trace OUTPUT 编号` 追踪一条会改变结论的记录。用 `python -B OUTPUT/solve.py INPUT NEW_OUTPUT NEW_WORK` 换路径复算。保留已有成果。失败先看 WORK/run.json 的阶段和具体原因。部分结果须说明哪些结论待定及需要补齐什么。
 
-## 平台交付
-
-读 /input/case.json 和 task.md，按实际输入运行，工作区在 /app/work。输出放 /app/output。若目录已存在，在新目录完成核对后按合同复制指定成品和所需依赖，保持相对路径。result.json 应含原 case_id、实际 output_contract 所有字段、诚实状态与依据。不能自动映射时按工单编写并验证。区分材料缺失、无法判断和程序故障。尽早保留可复核部分，严禁提前标记成功。最后在实际输出目录重新检查。
+工单超出覆盖范围时，仅对未覆盖的部分补程序，按需调用 [独立核验工具](methods.md#自写脚本) 或读取函数。入口一并带齐查询、必要依赖和复核证据。不要把字段存在性检查当成科研判断。

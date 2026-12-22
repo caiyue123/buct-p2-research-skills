@@ -26,6 +26,45 @@ def check_plots(entry):
         raise AssertionError("stale plot reference or value accepted")
 
 
+def check_analysis(entry):
+    """Verify keyed readings and a recomputed statistical result using the new API."""
+    spec = importlib.util.spec_from_file_location("analysis_replay_audit", entry / "audit.py")
+    audit = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(audit)
+    target = {"test": {"n": 2, "difference": 1.0}}
+    by_id = {"01": {"value": 2.0}, "02": {"value": 1.0}}
+    valid_rows = "id,value\n02,1\n01,2\n"
+    with TemporaryDirectory() as td:
+        root = Path(td)
+        table = root / "rows.csv"
+        case = root / "case.json"
+        contract = {"result.json": {"test": ["n", "difference"]}, "rows.csv": ["id", "value"]}
+        case.write_text(json.dumps({"case_id": "sample", "output_contract": contract}), encoding="utf8")
+
+        def verify(test, rows):
+            data = {"case_id": "sample", "test": test}
+            (root / "result.json").write_text(json.dumps(data), encoding="utf8")
+            table.write_text(rows, encoding="utf8")
+            audit.inspect_case(case, root)
+            audit.match(data, target)
+            audit.by_key(table, "id", by_id)
+
+        verify(target["test"], valid_rows)
+        for test, rows in [
+            ({"n": "2", "difference": 1.0}, valid_rows),
+            ({"n": 2, "difference": -1.0}, valid_rows),
+            ({"n": 2}, valid_rows),
+            (target["test"], "id,value\n01,2\n01,1\n"),
+            (target["test"], "id,value\n1,2\n02,1\n"),
+            (target["test"], "id,value\n01,1\n02,2\n"),
+        ]:
+            try:
+                verify(test, rows)
+            except ValueError:
+                continue
+            raise AssertionError("inconsistent results or sample keys accepted")
+
+
 def check(entry):
     module=importlib.util.spec_from_file_location("delivery",entry/"verify_result.py")
     v=importlib.util.module_from_spec(module)
@@ -86,7 +125,9 @@ if __name__=="__main__":
     for folder in entries:
         sys.path.insert(0, str(folder))
         try:
-            if folder.name == "evidence-plots":
+            if folder.name == "analysis-replay":
+                check_analysis(folder)
+            elif folder.name == "evidence-plots":
                 check_plots(folder)
             else:
                 check(folder)

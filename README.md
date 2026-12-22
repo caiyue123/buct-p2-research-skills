@@ -7,7 +7,7 @@
 | [数据清洗](aggregate-clean/SKILL.md) | 原值、单位换算、空值原因和合并行 | [示例](aggregate-clean/rules.md) |
 | [统计分析](inference-audit/SKILL.md) | 观察单位、效应量、区间和多重比较 | [配置](inference-audit/plan.md) |
 | [科研数据可视化](evidence-plots/SKILL.md) | 从图中读数追溯原始记录，核对换表后的统计与印刷尺寸 | [绘图配置与示例](evidence-plots/guide.md) |
-| [多步骤分析](analysis-replay/SKILL.md) | 检查点、失效文件和重跑记录 | [配置](analysis-replay/plan.md) |
+| [多步骤数据分析](analysis-replay/SKILL.md) | 逐条核对来源、样本与图点，判断争议读数会否改变组差方向 | [最小示例](analysis-replay/guide.md) · [按任务配置](analysis-replay/recipes.md) |
 | [系列图一致性](series-style/SKILL.md) | 素材与插槽、箭头方向和复用计划 | [验证](series-style/SUBMISSION.md) |
 | [科研图标签校对](figure-label-guard/SKILL.md) | 局部差异、保护区与逐字回读 | [验证](figure-label-guard/SUBMISSION.md) |
 | [论文转学术 PPT](paper-to-talk/SKILL.md) | 逐页主张与原文、原生表格、讲稿和实际导出画面 | [制稿手册](paper-to-talk/session.md) · [改稿示例](paper-to-talk/craft.md) |
@@ -16,7 +16,23 @@
 
 ## 本地试用
 
-使用 Python 3.10 或以上版本。在仓库根目录运行 `python -B check_examples.py`。此检查只需标准库。科研数据可视化检查结果中的图件引用和统计值能否与登记值一致，其他目录检查嵌套清单和损坏文档。科学结论和图件可读性需要结合数据另行复核。
+使用 Python 3.10 或以上版本。在仓库根目录运行 `python -B check_examples.py`。此检查只需标准库。科研数据可视化检查结果中的图件引用和统计值能否与登记值一致，多步骤分析检查样本键、差值方向与记录对应关系，其余目录检查嵌套清单和损坏文档。科学结论和图件可读性需要结合数据另行复核。
+
+### 复算一份科研记录
+
+[多步骤数据分析](analysis-replay/SKILL.md)用一个计划连接原表、只读 SQLite、统计、图表与中文报告。它能按编号追溯读数、去留原因和图点。两份材料有分歧时，先查签发依据，再判断哪些读数足以让两组均值差反向。来源选择的影响和抽样置信区间分别报告。
+
+按[最小示例](analysis-replay/guide.md)安装依赖，创建 `INPUT/measure.csv`，把[入口里的 JSON](analysis-replay/SKILL.md)存为仓库根目录的 `plan.json`。在根目录使用新的输出路径。
+
+```sh
+python -B analysis-replay/run.py inspect INPUT
+python -B analysis-replay/run.py run plan.json INPUT OUTPUT WORK
+python -B analysis-replay/run.py check OUTPUT INPUT
+python -B analysis-replay/run.py trace OUTPUT 07
+python -B OUTPUT/solve.py INPUT FRESH NEW_WORK
+```
+
+示例共 7 条记录。编号 07 的载荷是约定缺失码，保留在记录表，6 条有效记录进入比较，A 减 B 为 3 N。将原表示例中 01 的载荷由 8 改为 11 后，用交付的 `solve.py` 在另一个新目录复算，差值变为 4 N。对照 `report.md`、`ledger.csv` 和 `figure.png` 检查变化。实际研究请重新核实键、单位、检验前提和缺失码。[方法范围](analysis-replay/methods.md)和[复核记录](analysis-replay/SUBMISSION.md)说明了结论的适用条件。
 
 ### 试做一份学术报告
 
