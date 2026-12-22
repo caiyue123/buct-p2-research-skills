@@ -4,7 +4,7 @@
 
 | 任务与入口 | 可核查的输出 | 说明 |
 |---|---|---|
-| [数据清洗](aggregate-clean/SKILL.md) | 原值、单位换算、空值原因和合并行 | [示例](aggregate-clean/rules.md) |
+| [科研数据清洗](aggregate-clean/SKILL.md) | 从原始量纲回查缺失码、舍入前差异、冲突行与每格去向 | [示例工单](aggregate-clean/example/input/task.md) · [规则](aggregate-clean/rules.md) |
 | [统计分析与结果解读](unitwise-stats/SKILL.md) | 从独立对象和原始读数重算差值、区间、分组相关与多重比较 | [计算示例](unitwise-stats/methods.md) · [适用范围与对照](unitwise-stats/SUBMISSION.md) |
 | [科研数据可视化](evidence-plots/SKILL.md) | 从图中读数追溯原始记录，核对换表后的统计与印刷尺寸 | [绘图配置与示例](evidence-plots/guide.md) |
 | [多步骤数据分析](analysis-replay/SKILL.md) | 逐条核对来源、样本与图点，判断争议读数会否改变组差方向 | [最小示例](analysis-replay/guide.md) · [按任务配置](analysis-replay/recipes.md) |
@@ -16,7 +16,17 @@
 
 ## 本地试用
 
-使用 Python 3.10 或以上版本。在仓库根目录运行 `python -B check_examples.py`。此检查只需标准库，包含[统计历史版](inference-audit/SKILL.md)和当前统计版的字段检查。科研数据可视化检查结果中的图件引用和统计值能否与登记值一致，多步骤分析检查样本键、差值方向与记录对应关系，其余目录检查嵌套清单和损坏文档。科学结论和图件可读性需要结合数据另行复核。
+使用 Python 3.10 或以上版本。在仓库根目录运行 `python -B check_examples.py`。此检查只需标准库，包含[统计历史版](inference-audit/SKILL.md)和当前统计版的字段检查。清洗示例核对来源、真零和缺测码，并逐一检出六种被改动的交付内容。科研数据可视化检查结果中的图件引用和统计值能否与登记值一致，多步骤分析检查样本键、差值方向与记录对应关系，其余目录检查嵌套清单和损坏文档。科学结论和图件可读性需要结合数据另行复核。
+
+### 复核一份论文汇总表
+
+同一列出现两个 −999 mV，一个来自 −0.999 V 换算，另一个在原表里代表缺测。如何保住第一项，又不把第二项算作实验结果？运行下面的[合成练习](aggregate-clean/example/input/task.md)，程序会先依据[数据字典](aggregate-clean/example/input/dictionary.csv)在原单位下识别缺失码，再换算和比对整组记录。
+
+```sh
+python -B aggregate-clean/scripts/clean.py run aggregate-clean/example/plan.json aggregate-clean/example/input clean-demo --verify
+```
+
+请使用新的输出目录。打开 `clean-demo/cleaned.csv`，前三条的读数依次为 −999、空白和 0。10 行转录合并成 9 行，`review.csv` 列出两条冲突和一条编号损坏的记录。`lineage.csv` 可追溯全部 40 个原始格。`quality.md` 说明哪些值仍需核实。处理新表时先读[入口说明](aggregate-clean/SKILL.md)，按工单调整[规则计划](aggregate-clean/example/plan.json)，不要用本例的缺测码套用其他来源。
 
 ### 从原始读数复算一个均值差
 

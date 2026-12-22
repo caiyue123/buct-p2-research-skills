@@ -6,6 +6,55 @@ import json
 import sys
 
 
+def check_clean(entry):
+    """Rebuild the example, check the original units, then undo each corruption in isolation."""
+    import csv
+    import subprocess
+
+    cli = [sys.executable, "-B", "-X", "utf8", str(entry / "scripts/clean.py")]
+    source = entry / "example/input"
+
+    def run(*args, expected=0):
+        result = subprocess.run([*cli, *args], capture_output=True, timeout=60)
+        if result.returncode != expected:
+            raise AssertionError((args[0], result.returncode, result.stderr.decode("utf8", "replace")[:200]))
+        return result
+
+    with TemporaryDirectory() as td:
+        out = Path(td) / "clean"
+        run("run", entry / "example/plan.json", source, out, "--verify")
+        with (out / "cleaned.csv").open(encoding="utf8", newline="") as f:
+            rows = list(csv.DictReader(f))
+        if len(rows) != 9 or [r["v"] for r in rows[:3]] != ["-999", "", "0"]:
+            raise AssertionError("A converted value, missing code or zero was lost")
+        summary = json.loads((out / "summary.json").read_bytes())
+        if summary["input_rows"] != 10 or summary["review_rows"] != 3:
+            raise AssertionError("Check row counts")
+        with (out / "lineage.csv").open(encoding="utf8", newline="") as f:
+            if len(list(csv.DictReader(f))) != 40:
+                raise AssertionError("Incomplete cell mapping")
+        mutations = [
+            ("cleaned.csv", b",-999,mV", b",,mV"),
+            ("review.csv", b"1201", b"1200"),
+            ("lineage.csv", b"one.csv,2,", b"one.csv,3,"),
+            ("quality.md", "10 行".encode(), "11 行".encode()),
+            ("result.json", b'"partial"', b'"complete"'),
+            ("input/one.csv", b"0.999", b"0.998"),
+        ]
+        for name, old, new in mutations:
+            path = out / name
+            original = path.read_bytes()
+            changed = original.replace(old, new, 1)
+            if changed == original:
+                raise AssertionError("Mutation missing in " + name)
+            try:
+                path.write_bytes(changed)
+                run("verify", out, "--against", source, expected=2)
+            finally:
+                path.write_bytes(original)
+        run("verify", out, "--against", source)
+
+
 def check_plots(entry):
     """Exercise real result bindings without loading the rendering dependencies."""
     from bindings import equal_fields
@@ -156,7 +205,9 @@ if __name__=="__main__":
     for folder in entries:
         sys.path.insert(0, str(folder))
         try:
-            if folder.name == "analysis-replay":
+            if folder.name == "aggregate-clean":
+                check_clean(folder)
+            elif folder.name == "analysis-replay":
                 check_analysis(folder)
             elif folder.name == "unitwise-stats":
                 check_stats(folder)

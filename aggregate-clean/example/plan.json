@@ -1,0 +1,21 @@
+{
+  "basis":"task.md 与 dictionary.csv 第 2 至 5 行",
+  "merge":true,
+  "fields":{
+    "sample":{"strip":true,"fold":"digits","digits":4},
+    "method":{"strip":true,"upper":true,"allowed":["A","B"]},
+    "unit":{"strip":true,"map":{"μV":"µV"}}
+  },
+  "values":{"v":{
+    "unit":"unit","target":"mV","units":{"V":1000,"µV":"0.001"},
+    "strip":true,"fold":"digits","minus":true,"missing":{"ND":"not_detected"},
+    "codes":{"mV":{"-999":"sentinel"}},"min":-1200,"max":1200
+  }},
+  "probes":[
+    {"row":2,"field":"v","value":"-999","unit":"mV","review":false,"basis":"原单位 V，-0.999 乘 1000，有效"},
+    {"row":3,"field":"v","value":"","reason":"missing:sentinel","review":false,"basis":"源单位 mV 的数值码"},
+    {"row":6,"field":"v","value":"-0.999","unit":"mV","review":false,"basis":"µV 的 -999 是有效值"},
+    {"source":"two.csv","row":3,"field":"v","value":"1201","reason":"out_of_range","review":true,"basis":"超过 1200 mV，保留并标记"}
+  ],
+  "notes":["按样品和方法联合核对。来源单位决定缺失码含义。未检测、登记缺失和真实零分别保留证据。"]
+}

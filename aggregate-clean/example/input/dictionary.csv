@@ -1,0 +1,5 @@
+field,type,digits,canonical_unit,min,max,rule
+sample,id,4,,,,规范为四位数字文本。保留前导零。
+method,text,,,,,方法以大写 A 或 B 表示。
+v,number,,mV,-1200,1200,电位。V 乘 1000。µV 除 1000。只在源单位 mV 时把数值 -999 判成缺失。ND 为未检测。闭区间外保留并复核。
+unit,text,,,,,微伏可写 μV 或 µV。严格区分大小写。

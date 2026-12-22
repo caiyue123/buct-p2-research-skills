@@ -1,0 +1,38 @@
+{
+  "case_id": "demo-electrode",
+  "sources": [
+    "one.csv",
+    "two.csv"
+  ],
+  "keys": [
+    "sample",
+    "method"
+  ],
+  "numeric": [
+    "v"
+  ],
+  "dictionary": "dictionary.csv",
+  "output_contract": {
+    "table": "path",
+    "report": "path",
+    "lineage": "path",
+    "review": "path",
+    "summary": "path",
+    "code": "path",
+    "rules": "path",
+    "log": "path",
+    "status": {
+      "type": "string",
+      "enum": [
+        "complete",
+        "partial"
+      ]
+    },
+    "uncertainty": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}
