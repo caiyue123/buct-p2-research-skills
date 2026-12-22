@@ -1,11 +1,11 @@
 # 科研数据、图稿与学术汇报工具
 
-九个可单独使用的 Skill。每个目录的 `SKILL.md` 是操作入口，`SUBMISSION.md` 解释适用条件、验证样例和限制。按实际任务选一个目录即可。公开示例来自合成材料和公开数据，不包含评测输入或正式答案。
+下表列出九类任务的当前入口。每个目录都可独立使用，`SKILL.md` 说明操作步骤，`SUBMISSION.md` 解释适用条件、验证样例和限制。公开示例来自合成材料和公开数据，不包含评测输入或正式答案。
 
 | 任务与入口 | 可核查的输出 | 说明 |
 |---|---|---|
 | [数据清洗](aggregate-clean/SKILL.md) | 原值、单位换算、空值原因和合并行 | [示例](aggregate-clean/rules.md) |
-| [统计分析](inference-audit/SKILL.md) | 观察单位、效应量、区间和多重比较 | [配置](inference-audit/plan.md) |
+| [统计分析与结果解读](unitwise-stats/SKILL.md) | 从独立对象和原始读数重算差值、区间、分组相关与多重比较 | [计算示例](unitwise-stats/methods.md) · [适用范围与对照](unitwise-stats/SUBMISSION.md) |
 | [科研数据可视化](evidence-plots/SKILL.md) | 从图中读数追溯原始记录，核对换表后的统计与印刷尺寸 | [绘图配置与示例](evidence-plots/guide.md) |
 | [多步骤数据分析](analysis-replay/SKILL.md) | 逐条核对来源、样本与图点，判断争议读数会否改变组差方向 | [最小示例](analysis-replay/guide.md) · [按任务配置](analysis-replay/recipes.md) |
 | [系列图一致性](series-style/SKILL.md) | 素材与插槽、箭头方向和复用计划 | [验证](series-style/SUBMISSION.md) |
@@ -16,7 +16,21 @@
 
 ## 本地试用
 
-使用 Python 3.10 或以上版本。在仓库根目录运行 `python -B check_examples.py`。此检查只需标准库。科研数据可视化检查结果中的图件引用和统计值能否与登记值一致，多步骤分析检查样本键、差值方向与记录对应关系，其余目录检查嵌套清单和损坏文档。科学结论和图件可读性需要结合数据另行复核。
+使用 Python 3.10 或以上版本。在仓库根目录运行 `python -B check_examples.py`。此检查只需标准库，包含[统计历史版](inference-audit/SKILL.md)和当前统计版的字段检查。科研数据可视化检查结果中的图件引用和统计值能否与登记值一致，多步骤分析检查样本键、差值方向与记录对应关系，其余目录检查嵌套清单和损坏文档。科学结论和图件可读性需要结合数据另行复核。
+
+### 从原始读数复算一个均值差
+
+下载 [unitwise-stats](unitwise-stats/) 目录，在装有 NumPy、SciPy、Matplotlib 和 Pillow 的环境中，按[最小示例](unitwise-stats/methods.md)准备 `in/trial.csv` 和 `plan.json`。以仓库根目录为工作目录，在尚未使用的输出路径运行以下命令。
+
+```sh
+python -B unitwise-stats/study.py plan.json in out
+python -B out/run.py in out2
+python -B unitwise-stats/verify.py out2 in
+```
+
+示例中每组有三个试件，B 组比 A 组平均高 3 N，95% 置信区间约为 [−1.16, 7.16] N。先读 `out/report.md`，再从 `out/analysis.csv` 的 `source_records` 回查 `out/records.csv` 和 `out/snapshot.json`。第二条命令仅使用已交付的程序重算，适合收到新一批同结构数据时复核。
+
+使用自己的数据时，按字典填写缺失码和独立对象编号。读数多的试件可能被过度加权，合并的相关方向也可能和每组相反。方法说明列出了如何核对权重、组内外贡献和失伴对象。抽样结构、变量含义及适用范围仍需研究者确认。
 
 ### 复算一份科研记录
 

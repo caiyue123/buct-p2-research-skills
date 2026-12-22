@@ -65,6 +65,37 @@ def check_analysis(entry):
             raise AssertionError("inconsistent results or sample keys accepted")
 
 
+def check_stats(entry):
+    """Check the live statistical field mapper and typed output contract."""
+    module = importlib.util.spec_from_file_location("unitwise_verify", entry / "verify.py")
+    v = importlib.util.module_from_spec(module)
+    module.loader.exec_module(v)
+    fields = {"counts": "$groups.*.n", "difference": "$estimate", "interval": "$ci"}
+    source = {"groups": [{"n": 3}, {"n": 4}], "estimate": 1.5, "ci": [-0.25, 3.25]}
+    row = dict(v.project(fields, source), case_id="example")
+    if row != {"case_id": "example", "counts": [3, 4], "difference": 1.5, "interval": [-0.25, 3.25]}:
+        raise AssertionError("incorrect projection")
+    spec = {"counts": "integer[2]", "difference": "number", "interval": "number[2]"}
+    with TemporaryDirectory() as d:
+        work = Path(d)
+        case = work / "case.json"
+        case.write_text(json.dumps({"case_id": "example", "output_contract": spec}), encoding="utf8")
+        def validate(data):
+            (work / "result.json").write_text(json.dumps(data), encoding="utf8")
+            v.contract(case, work)
+        validate(row)
+        for damaged in (
+            dict(row, case_id="other"), dict(row, counts=[True, 4]),
+            dict(row, counts=[3]), dict(row, difference="1.5"),
+            dict(row, interval=[-0.25, None]), {k: x for k, x in row.items() if k != "difference"},
+        ):
+            try:
+                validate(damaged)
+            except ValueError:
+                continue
+            raise AssertionError("invalid statistical output accepted")
+
+
 def check(entry):
     module=importlib.util.spec_from_file_location("delivery",entry/"verify_result.py")
     v=importlib.util.module_from_spec(module)
@@ -120,13 +151,15 @@ def check(entry):
 
 if __name__=="__main__":
     entries=sorted(f.parent for f in Path(__file__).resolve().parent.glob("*/SKILL.md"))
-    if len(entries)!=9:
-        raise SystemExit("expected nine skills")
+    if len(entries)!=10:
+        raise SystemExit("expected nine current entries and one historical entry")
     for folder in entries:
         sys.path.insert(0, str(folder))
         try:
             if folder.name == "analysis-replay":
                 check_analysis(folder)
+            elif folder.name == "unitwise-stats":
+                check_stats(folder)
             elif folder.name == "evidence-plots":
                 check_plots(folder)
             else:
