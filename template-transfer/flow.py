@@ -31,9 +31,33 @@ def body_area(page,layout,head,size,protected):
     top=.27 if head is None else head[1]+head[3]+.11
     if head and (min(head)<0 or head[0]+head[2]>w+.01 or any(overlap(head,z['box'])>.001 for z in protected)):
         raise ValueError("protected or invalid title")
-    box=[left,top,w-2*left,h-top-.16]
+    bottom=h-.16
+    if head:
+        # A title can occupy just part of a dark header. A body line must not straddle its lower edge.
+        profile=layout.get("profile",{})
+        from theme import ratio
+        for part in profile.get('plates',[]):
+            a,b,c,d=part['box']
+            ink=part.get('rgb')
+            if not ink or not profile.get('base') or ratio(ink,profile['base'])<1.25:continue
+            if (c>=.76*w and .025*h<=d<=.34*h and b<=.05*h and a<=head[0]+head[2]/2<=a+c
+                and b<=head[1]+head[3]/2<=b+d and b+d>head[1]+head[3]-.08):
+                top=max(top,b+d+.12)
+    box=[left,top,w-2*left,bottom-top]
+    if (scan:=layout.get('view')) and (head is None or head==scan['title']):
+        box=scan['body'][:]
+        if head is None and page.get('role')=='cover' and scan['title_bg']==scan['body_bg']:
+            a,b,c,d=scan['title']
+            x,y,s,t=box
+            # Reuse only the shared clear column. Never span a different coloured header.
+            if min(a+c,x+s)-max(a,x)>.73*s and y-b-d<.19:
+                box=[max(a,x),b,min(a+c,x+s)-max(a,x),y+t-b]
     if min(box[2:])<1.1:raise ValueError("no room below title")
-    return [v/914400 for v in fit_region([Inches(x) for x in box],protected)]
+    area=[v/914400 for v in fit_region([Inches(x) for x in box],protected)]
+    if page.get('_credit_gap'):
+        area[3]-=page['_credit_gap']
+        if area[3]<1.1:raise ValueError("no free row for inherited text")
+    return area
 
 def reflow(page,source,template):
     from layout import role,TITLE,kind

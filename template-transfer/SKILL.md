@@ -1,38 +1,48 @@
 ---
 name: template-transfer
-description: "按指定 PPTX 模板迁移学术报告，或以论文和目标模板新建可编辑汇报。保留原生图表、工作簿与讲稿，按工单复核科学证据、实际渲染和交付清单。"
+description: "学术 PPT 模板与格式适配。用户提供目标 PPTX，并要求迁移已有汇报、跨画幅重排，或依据论文新建可编辑学术幻灯片时使用。保留母版、图表、讲稿与逐页证据，核对真实导出。"
 ---
 
-# 学术汇报模板适配
+# 学术 PPT 模板适配
 
-先读完整工单与原始材料，确认受众、语言、时长、页数、版式权限、是否能删除模板样例页、不可改动项、输出目录及字段。以下路径用实际值替换，S 指向本目录。仅在获准后用模板重新生成页面。保持输入只读。先看最长标题、信息最密的一页、页脚与标识在导出中的表现。
+先读实际任务、`case.json`、`task.md`、材料清单及工单。确认听众、语言、页数、时长、可改内容、样例页处理、导出格式和结果字段。已有起始稿时逐页迁移，只有要求新建时才重组织论文。输入保持只读。下面的路径按工单替换。
 
-## 从工单开始
-
-在同一环境运行下列命令。需要 Python 3.10+、python-pptx、Pillow、lxml、openpyxl、pypdf 或 PyMuPDF，预览 PNG 用 Poppler。自动导出用 LibreOffice。详细依赖和底层接口见 [usage.md](usage.md)。
+## 1　识别模板和难页
 
 ```sh
-python -B "$S/start.py" init input/case.json job --seconds 180
+S=/skills/weekly-skill
+cd /app/work
+python -B "$S/start.py" init /input/case.json job
 ```
 
-按实际时长设置。默认同目录 target.pptx、paper.pdf，有 source.pptx 就迁移。其他路径加 --template、--paper、--source，强制新建用 --build --count N。检查 job/contract.json 和 template.json，未知必填项须按工单另行适配。**只需编辑 job/brief.json 即可生成首稿。** 查看 paper.json 的 PDF 物理页和原文。
+核对 `job/scan.json` 中的最密页、最长标题、最多图页、母版、槽位和标识区。查看 `contract.json`。原稿与模板要分清。迁移时核对 `source_fixed_text` 和 `inherit_text`，辨别研究者署名与应去除的旧模板标识。歧义时用 `--source`、`--template`、`--paper`、`--count`、`--seconds`、`--audience` 或 `--build`。依赖问题运行 `python -B "$S/start.py" doctor`。特殊合同、安装和练习见 [使用说明](usage.md)。
 
-- **迁移**。对照 source.json 逐页核对 claim。按原稿保留顺序、正文、备注、隐藏状态、可编辑表格和原生图表。先留空布局选择，由程序自动择版。核实 suggestions.json 里同页从 1 开始的候选后可填 `"refs":[2,3]`。候选来自数字和词语匹配，可能跨行或不相关，须核实上下文和表头。也可直接写原文短引。需要严格匹配占位符时在 brief 顶层设置 slots_only 为 true，逐项核实对象绑定。
-- **新建**。每页写 title、body 字符串数组、notes、refs。可写 claim、footer 及一项 visual。按问题、方法、结果和适用边界组织，各页给出具体结论和证据，说明分母、实验条件、指标方向及单位。原生表格示例为 `"visual":{"kind":"table","rows":[["方案","时间 (s)"],["A","8"]],"weights":[2,1]}`。文字配图表时用一句简短导读。首稿采用内容版式和自由正文框，深色底、复杂多栏、严格占位符请用 [显式 items](usage.md)。
-- 两种路径均支持 `"refs":[[1,"exact words on physical page 1"]]`。实际填写同一 PDF 里的连续原文。额外文件和行列关系用 sources。不要用数字相同代替主张与来源相符。按实际报告调整逐页秒数，保持总秒数。
+## 2　只填写 job/brief.json
 
-## 导出和复核
+保留路径、总时长和页数。每页给一句可验证的 `claim`，分配正整数 `seconds`，合计等于工单。打开 `paper.json` 和论文原页，写入 `"refs":[[3,"该 PDF 第 3 页的连续原文"]]`。图注、表头、单位、数值和适用条件分条引用，使用从 1 开始的文件页码。另有材料时加 `sources`。
+
+- **迁移已有稿**　对照 `source.json` 逐页核实原文、图片可见范围、原生图表、备注和隐藏状态。`"refs":[2,3]` 表示同页 `suggestions.json` 的第 2、3 个候选，逐条核实后方可用。先让脚本试布局。指定槽位、禁改颜色或强制保留标签时按[排版选项](design.md)设置。
+- **依据论文新建**　按指定页序讲清问题、方法、结果和局限。先连读各页主张，确认比较基线、结论适用范围和转场。一页集中回答一个问题。每页填 `title`、`body` 字符串数组、`notes`、`refs`，可加 `footer` 和 `visual`。标题讲清这一页的发现或问题，正文交代读图方式、条件与限制，备注解释比较对象和过渡。可编辑表示例如 `"visual":{"kind":"table","rows":[["组别","时长 (s)"],["A","8"],["B","13"]]}`。
+
+图表保留图号、轴名、图例、尺度和精度。按[逐页撰写](usage.md#逐页撰写)用 `paper_figure` 取图。图内文字全为轮廓或像素时，写明可见标签与同页图注，完成原图和导出图的逐项核对。数值有原表且允许改绘时，可从 [source_table 或 source_pair](usage.md#从原始数据行制作可编辑表格) 生成原生表或同刻度双图。无准确读数时保留原图，禁止按柱高估读。论文内部存在冲突时列明两处依据与影响。若工单要求保留矛盾原稿，标出具体位置和复算过程。
+
+## 3　导出并逐页检查
 
 ```sh
-python -B "$S/start.py" make job --export
-pdftoppm -scale-to 1400 -png job/v1/presentation.pdf job/page
+python -B "$S/start.py" make job --export --stage preview
 ```
 
-先看 job/v1/result-draft.json 的 exceptions、evidence-check.json、fit.json（迁移）、render-check.json。逐页看真实导出图，对照原稿和论文，检查字号层级、行尾、表格、页码、标识、图例和公式。检查讲稿、图表与原文行列的对应关系，特别关注正负号、单位、百分比和百分点。多级表头、跨语言、条件和方向要主动回查。证据状态 match、conflict、review 分别表示局部吻合、冲突、待核。没有告警也需核实。
+`preview` 是独立目录内可核验的 `partial` 阶段稿。直接打开 `job/v1/review.html`，或逐页打开 `job/v1/pages/*.png` 并对照 `review-queue.json` 和 `result-draft.json`。查看全部页面，包括后半册。遇到导入模板，检查空版式实图测得的标题位置、页码和固定标识，选项见[模板检查](design.md#导入的模板)。先看投影大小，再放大核实小字。检查图例位置、数值与轴的对应、图片、脚注、备注、字体替换及模板标识。数字能从 PDF 提取仍须确认画面可见。完整检查见 [复核说明](review.md)。
 
-有问题修正 brief 后重新 make 并加 --rev v2，后续命令也加 --rev v2。若 pending_pages 非空，只补问题页，见 usage.md。无 LibreOffice 时去掉 --export，按 usage.md 用授权导出器配对，执行 `python -B "$S/start.py" inspect job`。无法出图须如实说明。禁止截图替代可编辑对象、回填过期 PDF 或未经许可改写源稿。
+需要修改时编辑 `brief.json`，另用 `--rev v2` 和新阶段目录，后续统一采用该版路径与复核表。没有真实导出、素材不足、合同不能满足或错误无法消除时，如实说明具体原因。
 
-## 按实际合同交付
+## 4　按真实状态交付
 
-- 审核通过后填写自动生成的 job/v1-review.json。逐页记录事实与视觉复核、剩余限制，保留摘要，核实后才将两项确认改为 true。执行 `python -B "$S/start.py" finish job output --review job/v1-review.json`。
-- 尚有冲突或授权不足时使用 `python -B "$S/start.py" finish job output --partial-reason "写清页号、原稿值、证据、影响和待办"`。保持 partial。已看完导出图但仍需保留事实冲突时，可在复核表加 `"status":"partial"`，填写实际视觉复核、逐页记录及 uncertainty 后单独使用 --review。未决项会一并记录在 exceptions。默认清单中的来源为原文件名，需保留路径时在 brief 中把 source_names_only 设为 false。交付只含合同要求的文件，未经复核的普通阶段稿可在复核后原位升级为完全同一稿件的完成版。重做后的新稿另选空目录。
+逐页核对后填写 `job/v1-review.json`。保留三个摘要，在 `page_review` 逐页记录证据位置、实际检查与限制，处理 `check_source`。若有 `figure_review`，逐项对照图内标签，记录观察结果。仅核实后才填 `facts_reviewed` 和 `render_reviewed` 为 true。填写 `uncertainty`，全部硬要求满足且无未决异常才设 `"status":"completed"`。交付到合同指定的空目录。
+
+```sh
+python -B "$S/start.py" finish job /app/output --review job/v1-review.json
+python -B "$S/verify_result.py" /input/case.json /app/output --plan job/v1.json
+```
+
+尚未完成复核时以 `--partial-reason "页码、未决事项、影响及原因"` 替代 `--review`。区分材料缺失、无法判断与执行失败。交付合同规定的可编辑件、真实导出和 `result.json`，其他检查材料留在工作区。

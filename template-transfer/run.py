@@ -5,9 +5,9 @@ import argparse,shutil,os,json
 from contract import preflight,adapt,DEFAULTS
 import deck,layout,proof,verify_result
 
-def prepare(brief,plan,work):
+def prepare(brief,plan,work,*,export=False):
     deck.ensure(plan.parent.resolve()==brief.parent.resolve() and not plan.exists(),"fresh plan beside brief required")
-    proposal=layout.propose(deck.load(brief),brief.parent)
+    proposal=layout.propose(deck.load(brief),brief.parent,export=export)
     deck.save(plan,proposal)
     deck.ensure(not proposal.get('pending_pages'),"partial plan saved; supply missing mappings and rerun layout.py")
     return deck.make(plan,work)
@@ -17,23 +17,36 @@ def inspect(plan,work,export=False):
     draft=proof.inspect(deck.load(plan),work,plan.parent)
     return draft
 
-def review_template(plan,work):
-    checks=inspect(plan,work)['compliance_checks']
+def review_template(plan,work,draft=None):
+    checks=(draft or inspect(plan,work))['compliance_checks']
     blank=dict(plan_hash=checks['plan_sha256'],pptx_sha256=checks['pptx_sha256'],pdf_sha256=checks['pdf_sha256'],
                facts_reviewed=False,render_reviewed=False,uncertainty='',page_review=['']*checks['pages'])
     if checks.get('rotated_text_pending'):blank['rotated_text_visible']=[]
+    if checks.get('visual_labels_pending'):
+        blank['figure_review']=[dict(row,checked_labels=[],observation='') for row in checks['visual_labels_pending']]
     return blank
 
-def finish(plan,work,case,dest,review=None,partial_reason=None):
+def finish(plan,work,case,dest,review=None,partial_reason=None,*,current=None):
     info=preflight(case)
     if partial_reason is not None:
         deck.ensure(isinstance(partial_reason,str) and partial_reason.strip(),'partial reason must be nonempty')
         deck.ensure(not review,'partial reason and review are mutually exclusive')
-        deck.ensure('uncertainty' in info['fields'],'no uncertainty field for partial reason')
+        deck.ensure('uncertainty' in info['fields'] or 'exceptions' in info['fields'],'no field for partial reason')
     obj=deck.load(plan)
     deck.ensure(info['case_id']==obj['case_id'],'case_id mismatch')
-    draft=inspect(plan,work)
+    import reading
+    if current is not None:
+        # Only within this process after make + real inspection. Full file, source and contract verification below.
+        deck.ensure(not review and partial_reason,'current inspection is for staging a partial only')
+        draft,report=current
+        deck.ensure(draft['status']=='partial' and draft['compliance_checks']['export_binding']=='verified','stale preview')
+    else:
+        draft=inspect(plan,work)
+        # Recompute on every separate finish. Never accept alerts from an editable sidecar at sign-off.
+        report=reading.extract(work,obj,previews=False)
+    reading.delivery_flags(work,draft,report)
     draft['uncertainty']=partial_reason or 'Pending source and rendering review'
+    if partial_reason and 'uncertainty' not in info['fields']:draft['exceptions'].append(partial_reason)
     preview=adapt(draft,info) if dest.is_dir() and any(dest.iterdir()) else None
     checks=draft["compliance_checks"]
     if review:
@@ -44,6 +57,11 @@ def finish(plan,work,case,dest,review=None,partial_reason=None):
         deck.ensure(checks['export_binding']=='verified','unverified export')
         stage=r.get('status','completed')
         deck.ensure(stage in ('partial','completed'),'invalid review status')
+        if checks.get('visual_labels_pending') and stage=='completed':
+            import slide_guard
+            slide_guard.verify_labels(checks['visual_labels_pending'],r.get('figure_review'))
+            checks.pop('visual_labels_pending')
+            checks['visual_labels_reviewed']=r['figure_review']
         pending=checks.get('rotated_text_pending')
         if pending and stage=='completed':
             # Resolve only extraction warnings for explicitly reviewed angled text.
@@ -79,10 +97,12 @@ def finish(plan,work,case,dest,review=None,partial_reason=None):
                     'only an identical partial may be promoted')
         previous=verify_result.load(manifest)
         expected=dict(preview)
-        if 'uncertainty' in preview:
-            reason=previous.get('uncertainty')
-            deck.ensure(isinstance(reason,str) and reason.strip(),'missing prior uncertainty')
-            expected['uncertainty']=reason
+        key=info['fields'].get('uncertainty')
+        if key and key in preview:
+            reason=previous.get(key)
+            seq=reason if isinstance(reason,list) else [reason]
+            deck.ensure(seq and all(isinstance(s,str) and s.strip() for s in seq),'missing prior uncertainty')
+            expected[key]=reason
         deck.ensure(json.dumps(previous,sort_keys=True)==json.dumps(expected,sort_keys=True),
                     'only an identical partial may be promoted')
         old=preview.get('compliance_checks',{})

@@ -12,7 +12,7 @@
 | [科研图标签校对](figure-label-guard/SKILL.md) | 局部差异、保护区与逐字回读 | [验证](figure-label-guard/SUBMISSION.md) |
 | [论文转学术 PPT](paper-to-talk/SKILL.md) | 逐页主张与原文、原生表格、讲稿和实际导出画面 | [制稿手册](paper-to-talk/session.md) · [改稿示例](paper-to-talk/craft.md) |
 | [学术 PPT 生成与编辑 7.5](deck-revision/SKILL.md) | 论文与模板制稿、讲稿查表、原生图与误差线联动勘误、授权区外画面对比 | [试用示例](deck-revision/usage.md) · [逐格核对](deck-revision/values.md) · [开发与实测](deck-revision/SUBMISSION.md) |
-| [模板迁移](template-transfer/SKILL.md) | 逐对象去向、版式和表格网格 | [示例](template-transfer/usage.md) |
+| [学术 PPT 模板与格式适配 8.0](template-transfer/SKILL.md) | 母版与占位符迁移、可编辑图表、论文分图与逐页证据 | [五个练习](template-transfer/usage.md) · [版式与图表](template-transfer/design.md) · [导出复核](template-transfer/review.md) · [方法与实测](template-transfer/SUBMISSION.md) |
 
 ## 本地试用
 

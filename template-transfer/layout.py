@@ -2,7 +2,7 @@
 from pathlib import Path
 from itertools import combinations
 import argparse
-import flow,slide_guard
+import flow,slide_guard,arrange,theme,scene
 from pptx import Presentation
 from deck import inventory,load,save,ensure
 
@@ -44,7 +44,18 @@ def infer_titles(original):
         groups.append(rows)
     repeated=Counter(sig for rows in groups for _,sig in rows)
     for page,rows in zip(original["pages"],groups):
-        if len(rows)!=1 or any(role(s) in TITLE and not s.get("empty_placeholder") for s in page["shapes"]):continue
+        if any(role(s) in TITLE and not s.get("empty_placeholder") for s in page["shapes"]):continue
+        if len(rows)>1:
+            # A subtitle can start near the top of the page. Accept a repeated earlier
+            # header only when its frame is separate, has the same width and is larger.
+            rows.sort(key=lambda pair:pair[0]["box"][1])
+            top,sig=rows[0]
+            x,y,w,h=top["box"]
+            if (repeated[sig]>=2 and y<=.105*height and w>=.68*width and all(
+                 sub["box"][1]>=y+h-.016 and abs(sub["box"][0]-x)<=.04*width and
+                 sub["box"][2]<=w+.04*width and top["base_pt"]>=sub["base_pt"]*1.12
+                 for sub,_ in rows[1:])):rows=rows[:1]
+        if len(rows)!=1:continue
         s,sig=rows[0]
         other=max((a.get("base_pt",0) for a in page["shapes"] if a is not s and a.get("text","").strip()),default=0)
         if repeated[sig]>=2 or s["base_pt"]>=max(24,other+2):page["inferred_title"]=s["id"]
@@ -112,42 +123,101 @@ def match(page,source,layout,size):
                                         source_order=[s["id"] for s in heads+body],unused_slots=len(items)))
 
 
-def propose(plan,base):
+def propose(plan,base,*,export=False):
     if plan["mode"]=="build":
         for i,page in enumerate(plan["pages"],1):
             ensure("layout" in page and page.get("items") and page.get("notes"),f"page {i}: build needs layout, notes and items")
         return plan
     ensure(plan["mode"]=="transfer","build or transfer required")
-    original=inventory(base/plan["start"])
+    import inherited
+    original=inventory(base/plan["start"],features=True,credits=True)
     infer_titles(original)
+    import headers
+    sections=headers.scan(original)
+    series=headers.series(original)
     template=inventory(base/plan["template"])
     ensure(len(original["pages"])==len(plan["pages"])==plan["count"],"page count")
     pres=Presentation(base/plan["template"])
+    import template_fields
+    fields=template_fields.detect(pres) if export else {}
+    first=int(pres._element.get("firstSlideNum","1"))
     for l in template["layouts"]:
         sample=pres.slides.add_slide(pres.slide_masters[l["master"]].slide_layouts[l["index"]])
         l["protected"]=slide_guard.protected(sample,pres.slide_width,pres.slide_height)
+        l["profile"]=theme.profile(sample.slide_layout)
+    if export:
+        import backdrop
+        backdrop.enrich(template,base/plan['template'],plan)
     pending=[]
     plan.pop("pending_pages",None)
     for i,(page,source) in enumerate(zip(plan["pages"],original["pages"]),1):
         try:
+            context=dict(page)
+            credits=inherited.choose(page,plan,source,context)
             if "map" in page:
+                ensure({d['inherited']['ref'] for d in page['map'].values() if 'inherited' in d}=={x['ref'] for x in credits},
+                       'manual map needs selected inherited credits, expand the automatic proposal first')
                 ensure("layout" in page,f"page {i}: supply explicit layout with manual map")
                 continue
-            context=dict(page)
             if "title_id" not in context and "inferred_title" in source:context["title_id"]=source["inferred_title"]
             if i==1 and plan["count"]>1:context.setdefault("role","cover")
-            options=[q for l in template["layouts"] if (q:=match(context,source,l,template["size"])) is not None]
+            can_read=("title_id" not in page and not page.get('slots_only',plan.get('slots_only',False))
+                      and page.get('adaptive',plan.get('adaptive',True)) and page.get('editorial',plan.get('editorial',True)))
+            section=sections.get(i-1) if can_read and context.get('role')!='cover' else None
+            if section:context['title_id']=section['title']
+            elif can_read and context.get('role')!='cover' and i-1 in series:
+                context['_title_series']=series[i-1]
+            eligible=dict(template,layouts=[l for l in template['layouts'] if not l.get('vertical') or 'layout' in page])
+            if (export and page.get('adaptive',plan.get('adaptive',True))
+                and not page.get('slots_only',plan.get('slots_only'))
+                and any(t.get('preview') for t in eligible['layouts'])):
+                eligible['layouts']=[backdrop.use(context,t) for t in eligible['layouts']]
+            options=[q for l in eligible["layouts"] if (q:=match(context,source,l,template["size"])) is not None]
             n=sum(not s.get("empty_placeholder") for s in source["shapes"])
             strict=page.get("slots_only",plan.get("slots_only",False))
-            if options and (strict or n<4):
-                choice=max(options,key=lambda a:a[0])[1]
-            elif strict:raise ValueError("no safe automatic slot match")
-            else:choice=flow.reflow(context,source,template)
+            choice=None
+            shapes=[dict(s) for s in source['shapes'] if not s.get('empty_placeholder')]
+            heads=[s for s in shapes if (s["id"]==context["title_id"] if "title_id" in context else role(s) in TITLE)]
+            body=[s for s in shapes if s not in heads]
+            if context.get("title_id") is not None:ensure(len(heads)==1,"check title_id")
+            for k in ("min_pt","table_min","source_min","title_min","restyle_tables","preserve_table_style","theme_emphasis","use_band","inline_emphasis","editorial","chart_min","preserve_chart_style","preserve_drawing_style","dense_chart","dual_lines","journal_tables","numeric_spacing"):
+                if k in plan:context.setdefault(k,plan[k])
+            # A dash pattern may already mean a forecast, subgroup or measurement.
+            import re
+            annotated=' '.join([source.get('notes',''),str(page.get('claim',''))]+[s.get('text','') for s in shapes])
+            if re.search(r'虚线|实线|点线|点划线|\b(?:dotted|solid|dashed|dashes|dotted|dash-dot)\b',annotated,re.I):
+                context['dual_lines']=False
+            if not strict and len(heads)<=1 and page.get('adaptive',plan.get('adaptive',True)):
+                if scene.eligible(body):
+                    choice=scene.plan(context,shapes,heads[0] if heads else None,eligible)
+                else:
+                    if section and heads:
+                        choice=headers.numbered(context,body,heads[0],eligible,original['size'],section)
+                    if can_read and context.get('role')=='cover':
+                        seq=headers.front(shapes,original['size'])
+                        if seq:
+                            choice=headers.cover(context,eligible,seq)
+                            if choice:context['title_id']=seq[1]['id']
+                    if not choice:choice=arrange.optimize(context,body,heads[0] if heads else None,eligible,original['size'])
+            if not choice:
+                if options and not credits and (strict or n<4):choice=max(options,key=lambda a:a[0])[1]
+                elif strict:raise ValueError("no safe automatic slot match")
+                else:choice=flow.reflow(context,source,eligible)
+            if credits:inherited.attach(context,choice,credits,eligible)
             basis=choice["layout_basis"]
             basis["role"]=context.get("role","content")
             if "title_id" in context:
                 basis.update(title_id=context["title_id"],title_source="explicit" if "title_id" in page else "inferred")
             page.update(choice)
+            if export:
+                used=next(t for t in eligible['layouts'] if t['master']==choice['master'] and t['index']==choice['layout'])
+                if used.get('view'):
+                    basis['empty_render']=used['view']
+                    if (context.get('role')!='cover' and not any(k in context for k in ('layout','master','keep_clear'))
+                        and not any(l.get('preview',{}).get('series') for l in template['layouts'])):
+                        used['preview']['series']=True
+                    template_fields.transferred(page,source,used,template,fields,i+first-1,plan)
+                    backdrop.record(used,page,template['size'])
         except (ValueError,KeyError) as e:
             pending.append(dict(page=i,reason=str(e),objects=[s["id"] for s in source["shapes"] if not s.get("empty_placeholder")]))
     if pending:plan["pending_pages"]=pending

@@ -4,8 +4,9 @@ from pathlib import Path
 
 DEFAULTS={'editable_source':'presentation.pptx','export_artifact':'presentation.pdf'}
 BASE=('case_id','status',*DEFAULTS,'content_map','compliance_checks','exceptions','uncertainty')
-ALIASES={'content_map':('evidence_map','slide_map'),'editable_source':('pptx_path','source_pptx'),
-         'export_artifact':('pdf_path','export_pdf'),'renderer':('render_engine',)}
+ALIASES={'content_map':('evidence_map','slide_map','page_map'),'editable_source':('pptx_path','source_pptx','pptx_file'),
+         'export_artifact':('pdf_path','export_pdf','pdf_file'),'renderer':('render_engine',),
+         'uncertainty':('uncertainties',)}
 EXTRA=('renderer','template_sha256','input_sha256','fonts','duration_seconds','plan_sha256','pptx_sha256','pdf_sha256')
 ROW='slide claim sources seconds layout changes notes visible_anchors rendered_characters provenance fact_checks timing'.split()
 CHECKS=(*EXTRA,'pages','export_binding','manual_visual_review','page_review','rotated_text_pending',
@@ -96,6 +97,12 @@ def preflight(case):
 def adapt(draft,info):
     data={**draft,**info['files']}
     data.update({k:draft['compliance_checks'][k] for k in EXTRA if k in draft['compliance_checks']})
+    uncertainty=info['fields'].get('uncertainty')
+    if uncertainty and 'uncertainty' in data:
+        t=rule(info['schema'],uncertainty).get('type')
+        if t=='array' or (uncertainty=='uncertainties' and not t):
+            msg=data['uncertainty']
+            data['uncertainty']=[] if msg.strip().casefold() in ('无','none') else [msg]
     result=project({name:data[k] for k,name in info['fields'].items() if k in data},info['schema'])
     for k in info['required']:
         if k not in result:raise ValueError('missing measured value '+k)

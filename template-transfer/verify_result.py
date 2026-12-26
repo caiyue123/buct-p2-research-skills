@@ -41,6 +41,14 @@ def changes_match(mode,page,pg,record,index):
         if sorted(m['source_id'] for m in items)!=sorted(map(int,expected)):
             raise ValueError(f'page {index}: incomplete transfer')
         ids=[m['target_id'] for m in items]
+        if 'number_field' in page or 'number_field' in record:
+            meta=record.get('number_field') or {}
+            opt=page.get('number_field') or {}
+            field=shapes.get(meta.get('id'))
+            if (not field or not field.get('placeholder','').startswith('SLIDE_NUMBER') or meta['id'] in ids or
+                field.get('text')!=opt.get('text') or field.get('slot')!=opt.get('slot') or
+                any(meta.get(k)!=field.get(k) for k in ('box','slot','text'))):
+                raise ValueError(f'page {index}: incorrect target slide number')
         for m in items:
             s=shapes.get(m['target_id'])
             if (not s or m['destination']!=expected[str(m['source_id'])] or
@@ -90,7 +98,7 @@ def consistency(data,root,plan_path=None,schema=None,cache=None):
     else:expect('manual_visual_review','reviewed' if done else 'pending')
     if done:
         expect('export_binding','verified')
-        if data.get('exceptions') or checks.get('rotated_text_pending'):raise ValueError('unresolved exceptions')
+        if data.get('exceptions') or checks.get('rotated_text_pending') or checks.get('visual_labels_pending'):raise ValueError('unresolved exceptions')
         if keep(schema,'compliance_checks') and keep(check_spec,'page_review'):
             notes=checks.get('page_review')
             if not isinstance(notes,list) or len(notes)!=len(rows) or not all(isinstance(n,str) and n.strip() for n in notes):
@@ -104,6 +112,12 @@ def consistency(data,root,plan_path=None,schema=None,cache=None):
         expect('template_sha256',sha(refs/plan['template']))
         if plan['mode']!='build':expect('input_sha256',sha(refs/plan['start']))
         expect('duration_seconds',plan['seconds'])
+        import slide_guard
+        labels=slide_guard.label_checks(plan)
+        if labels and keep(schema,'compliance_checks'):
+            if done and keep(check_spec,'visual_labels_reviewed'):
+                slide_guard.verify_labels(labels,checks.get('visual_labels_reviewed'))
+            if not done:expect('visual_labels_pending',labels)
     if any(type(r['slide'])!=int or r['slide']!=j for j,r in enumerate(rows,1)):raise ValueError('incomplete or duplicate page index')
     clocks=[r.get('seconds') for r in rows]
     amount=plan['seconds'] if plan else (data.get('compliance_checks') or {}).get('duration_seconds')
@@ -157,8 +171,17 @@ def consistency(data,root,plan_path=None,schema=None,cache=None):
             contexts.append(doc[a['page']-1])
         if pages:
             pg=pages[i]
-            if done and any(not norm(k) or norm(k) not in norm(rendered[i][2]) for k in row.get('visible_anchors',[])):
-                raise ValueError('absent PDF anchor')
+            if done:
+                # Alternate reading order is admissible only with the exact source text in its own measured frame.
+                for anchor in row.get('visible_anchors',[]):
+                    value=norm(anchor)
+                    if not value:raise ValueError('empty PDF anchor')
+                    if value in norm(rendered[i][2]):continue
+                    from render_check import positioned_words,frame_words
+                    lines,_=readback(root/data['export_artifact'],'words',lambda f:positioned_words(f,len(rows)))
+                    if not any(s.get('box') and not s.get('rotation') and value in norm(s.get('text','')) and
+                               norm(frame_words(lines[i],s['box']))==norm(s['text']) for s in pg['shapes']):
+                        raise ValueError('absent PDF anchor')
             if 'notes' in row and row['notes']!=pg['notes']:raise ValueError("stale notes")
             if 'layout' in row and row['layout']!=pg['layout']:raise ValueError("wrong slide layout")
             if not plan and texts:

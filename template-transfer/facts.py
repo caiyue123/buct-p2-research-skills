@@ -1,5 +1,5 @@
 """Cross-check typed observations against the cited excerpts, not against the exported PDF."""
-import re
+import re,plot_source
 from collections import defaultdict
 from evidence import dec,pairs,NUM,VAL,fields
 from fact_context import context_checks, raw_rows, normalized_unit, mentioned, direct_header, unit_in, summary
@@ -7,7 +7,9 @@ def key(s):return ' '.join(str(s).casefold().split())
 def unit(s):return normalized_unit(s)
 def refs(s):
     for hit in re.finditer(r'(?i)(\bfig(?:ure)?\.?|\btable|图|表)\s*(\d+)(?!\d)',s):
-        yield ('figure' if hit[1].lower().startswith('fig') or hit[1]=='图' else 'table'),hit[2]
+        # East Asian typefaces often encode the same reference number in full-width digits.
+        number=hit[2].translate(str.maketrans('０１２３４５６７８９','0123456789'))
+        yield ('figure' if hit[1].lower().startswith('fig') or hit[1]=='图' else 'table'),number
 def sentence(text):
     pattern=r'(?i)\b([\w.-]+)\s+and\s+([\w.-]+)\s+(?:were|are|measured)\s+('+NUM+r')\s*([a-z%µμ]+)\s+and\s+('+NUM+r')\s*([a-z%µμ]+),?\s+respectively\b'
     for m in re.finditer(pattern,text):
@@ -17,12 +19,15 @@ def sentence(text):
 def check(page,slide,contexts=None):
     outputs=[]
     lookup=defaultdict(set)
+    bindings=defaultdict(list)
     citations=defaultdict(set)
     rows_by_name=defaultdict(list)
     series=[]
     def track(obj,label,value,state,detail,**more):
         outputs.append(dict(object=str(obj),label=str(label),value=str(value),status=state,detail=detail,**more))
     log=track
+    for message in page.get('table_basis',{}).get('review',[]):
+        track('source table','table evidence',message,'review','Inspect source-tables.json and the original document')
     raw=raw_rows(page,contexts,track)
     for row in raw:
         rows_by_name[key(row['label'])].append(row)
@@ -53,6 +58,8 @@ def check(page,slide,contexts=None):
                (type(pos)!=int or not 1<=pos<=len(numbers) or numbers[pos-1]!=val)):
             raise ValueError("source row/value not found for "+label+" "+metric)
         lookup[(label,metric)].add((val,unit(fact['unit'])))
+        bindings[label,metric].append(dict(source=index,row=fact.get('row',fact['label']),number=pos,
+            value=str(val),unit=fact['unit']))
     def compare(obj,label,value,u,metric=''):
         k=key(label)
         n=dec(value)
@@ -71,6 +78,9 @@ def check(page,slide,contexts=None):
         anchors=[r['index'] for r in candidates]
         certain=len(candidates)==1 and candidates[0]['direct'] and key(candidates[0]['label'])==k
         context=dict(sources=anchors)
+        declared=bindings.get((k,key(metric))) or bindings.get((k,''))
+        if declared:
+            context.update(declared_positions=declared,sources=sorted(set(anchors+[r['source']for r in declared])))
         suspect=any(r.get('warnings',set()) & {metric,'*'} for r in candidates)
         if len(candidates)==1 and candidates[0]['line']:context['source_line']=candidates[0]['line']
         header=direct_header(candidates[0],metric) if certain else None
@@ -113,19 +123,34 @@ def check(page,slide,contexts=None):
         if 'chart' in s:
             chart=s['chart']
             measure,units=axis(s.get('axis_label',''))
+            categories=chart.get('categories',[])
+            block=plot_source.locate(page,contexts,[r[0] for r in chart.get('series',[])],categories)
             for name,values in chart.get('series',[]):
                 label=name if len(chart['series'])>1 or not measure else measure
                 series.append((s['id'],label,unit(units),list(chart.get('categories',[])),[dec(v) if v is not None else None for v in values]))
                 for category,v in zip(chart.get('categories',[]),values):
-                    if v is not None:compare(s['id'],category,v,units,label)
+                    if v is None:continue
+                    compare(s['id'],category,v,units,label)
+                    plot_source.corroborate(outputs[-1],block,name,category,units,values,categories,
+                                            s.get('plot_number_format') or '')
+                    # Display text and raw data carry different scales. Keep the original
+                    # comparison (and uncertainty) and make the expected surface form visible.
+                    if s.get('plot_number_format'):
+                        from plot_values import expected
+                        outputs[-1].update(number_format=s['plot_number_format'],expected_display=expected(s,v))
         rows=s.get('table',[])
         columns=defaultdict(list)
+        block=(plot_source.locate(page,contexts,[t[0] for t in rows[1:]],rows[0][1:]) if rows and
+               all(t and len(t)==len(rows[0]) for t in rows) else None)
         for i,row in enumerate(rows[1:],1):
             for j,v in enumerate(row[1:],1):
                 m=re.fullmatch(r'\s*('+NUM+r')\s*([%％‰°A-Za-zµμ/]*?)\s*(?:[*＊†‡⁎⁺⁻¹²³⁴⁵⁶⁷⁸⁹⁰]+|\[\d+\])?\s*',str(v))
                 if m and j<len(rows[0]):
                     label,u=axis(rows[0][j].rstrip('*＊†‡'))
                     compare(f"{s['id']}[{i},{j}]",row[0],m[1],m[2] or u,label)
+                    if block and all(plot_source._TOKEN.fullmatch(str(q)) for q in row[1:]):
+                        values=[plot_source._TOKEN.fullmatch(str(q))[1] for q in row[1:]]
+                        plot_source.corroborate(outputs[-1],block,row[0],rows[0][j],m[2] or u,values,rows[0][1:])
                     columns[j].append(dec(m[1]))
                 elif VAL.search(str(v)):
                     log(f"{s['id']}[{i},{j}]",row[0],v,'review','unparsed cell, check interval, uncertainty or footnote')

@@ -61,6 +61,31 @@ def text_into(source, target):
         raise ValueError("equation changed in transfer")
 
 
+def chart_copy(part,slide):
+    """Give the target its own chart XML. Retain workbook bytes and the original graph references."""
+    from pptx.parts.chart import ChartPart
+    from pptx.oxml import parse_xml
+    package=slide.part.package
+    copy=ChartPart.load(package.next_partname('/ppt/charts/chart%d.xml'),part.content_type,package,part.blob)
+    if any(rel.is_external for rel in part.rels.values()):
+        raise ValueError('linked chart data requires explicit review')
+    targets={}
+    for rel in part.rels.values():
+        target=rel.target_part
+        # A shared .xlsx part can make several otherwise valid charts impossible to open in PowerPoint.
+        # Create a byte-for-byte copy, with an independent internal address for each native chart.
+        if rel.reltype.endswith('/package') and target.partname.lower().endswith('.xlsx'):
+            from pptx.opc.package import Part
+            if target.rels:raise ValueError('nested spreadsheet relations require review')
+            name=package.next_partname('/ppt/embeddings/Microsoft_Excel_Sheet%d.xlsx')
+            value=Part.load(name,target.content_type,package,target.blob)
+            if value.blob!=target.blob:raise ValueError('embedded workbook differs')
+        else:value=target
+        targets[target.partname]=value
+    copy.rels.load_from_xml(part.partname.baseURI,parse_xml(part.rels.xml),targets)
+    if sorted(copy.rels)!=sorted(part.rels):raise ValueError('chart relationship mismatch')
+    return copy
+
 def clone(source,slide,rect,placeholder=None):
     """Transfer one graphic, its in-group connections, and supported relationships."""
     node=deepcopy(source._element)
@@ -81,6 +106,7 @@ def clone(source,slide,rect,placeholder=None):
         e.set("id",ids[old])
     for e in node.iter():
         if e.tag in (qn("a:stCxn"),qn("a:endCxn")):
+            if node.tag==qn('p:cxnSp'):continue # resolve endpoints once all target IDs exist
             if e.get("id") not in ids:
                 raise ValueError("cross-object connector needs a page-wide remap")
             e.set("id",ids[e.get("id")])
@@ -96,7 +122,7 @@ def clone(source,slide,rect,placeholder=None):
             if kind=="image":
                 _,rid=slide.part.get_or_add_image_part(io.BytesIO(r.target_part.blob))
             elif kind=="chart":
-                rid=slide.part.relate_to(r.target_part,r.reltype)
+                rid=slide.part.relate_to(chart_copy(r.target_part,slide),r.reltype)
             else:
                 raise ValueError("unsupported relationship "+kind)
             e.set(key,rid)
@@ -125,7 +151,7 @@ def clone(source,slide,rect,placeholder=None):
 
 
 def is_native(shape):
-    return (shape.has_chart or shape.has_table or shape._element.tag in (qn("p:pic"),qn("p:grpSp"))
+    return (shape.has_chart or shape.has_table or shape._element.tag in (qn("p:pic"),qn("p:grpSp"),qn("p:cxnSp"))
             or (not shape.is_placeholder and shape.shape_type in (ST.AUTO_SHAPE,ST.FREEFORM)))
 
 
