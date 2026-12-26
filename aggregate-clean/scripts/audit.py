@@ -1,5 +1,6 @@
 """Reconcile actual files with the source, not just totals printed by the renderer."""
 
+import json
 import re
 from collections import Counter, defaultdict
 from decimal import ROUND_HALF_EVEN, ROUND_HALF_UP, Decimal, localcontext
@@ -26,7 +27,18 @@ def revalue(ev, rule, actual, where):
     a, b, c = [rational(opt.get(k, n)) for k, n in [("pre", 0), ("scale", 1), ("offset", 0)]]
     if rule.get("role", "value") != "value":
         a, b, c = 0, abs(b), 0
-    x = Fraction(tr["source_number"])
+        if rule["role"] == "variance":
+            b **= 2
+    original = Fraction(tr["source_number"])
+    x = original
+    if "storage" in rule:
+        s = rule["storage"]
+        if isinstance(s,dict) and "by" in s:
+            s=s["rules"][tr["storage_code"]]
+        op=s if isinstance(s,dict) else {"scale":s}
+        d,e,f = [rational(op.get(k,n)) for k,n in (("pre",0),("scale",1),("offset",0))]
+        x=rational(tr["decoded"])
+        need((x-f)/e-d==original,where+" storage inverse")
     y = Fraction(actual)
     if "places" in rule:
         v = x * b + a * b + c
@@ -40,7 +52,7 @@ def revalue(ev, rule, actual, where):
             )
     else:
         need((y - c) / b - a == x, where + " inverse unit check")
-    need(not any(Fraction(k) == x for k in rule.get("codes", {}).get(u, {})), where + " sentinel leaked")
+    need(not any(rational(k) == original for k in rule.get("codes", {}).get(u, {})), where + " sentinel leaked")
     need(not rule.get("integer") or y.denominator == 1, where + " fractional count")
     need(rule.get("role", "value") == "value" or x >= 0, where + " negative spread")
     return x * b + a * b + c
@@ -89,6 +101,11 @@ def reconcile(dest, p, layout, data, paths, snapshot=None):
     actual_rows = {(r["source"], r["line"]): r for r in rows}
     numeric = direct = 0
     rounded_zero = Counter()
+    metric_ledger = defaultdict(Counter)
+    inactive = Counter()
+    touched = Counter()
+    original_empty = Counter()
+    to_review = defaultdict(set)
     for _, link in links:
         file = link["source"]
         row = int(link["source_row"])
@@ -105,12 +122,50 @@ def reconcile(dest, p, layout, data, paths, snapshot=None):
             where + " raw or duplicate",
         )
         seen[key] |= bits[k]
+        if hasattr(sources_in[key],"loc"):
+            need(link["source_pointer"]==sources_in[key].loc[src] and link["raw_type"]==sources_in[key].kinds[src],where+" JSON pointer or source type")
+            obj=json.loads(link["raw_json"],parse_float=Decimal)
+            if link["raw_type"]=="number":
+                need(link["raw_json"]==link["raw"] and type(obj) in (Decimal,int),where+" numeric text")
+            elif link["raw_type"]=="null":
+                need(obj is None and not link["raw"],where+" native null")
+            elif link["raw_type"]=="boolean":
+                need(type(obj) is bool and str(obj).lower()==link["raw"],where+" boolean")
+            else:
+                need(type(obj) is str and obj==link["raw"],where+" string")
         linked += 1
         need(
             expected_lines[key] == line and link["output_value"] == final[line][k],
             where + " wrong target",
         )
         r = actual_rows[key]
+        event = r["events"][k]
+        need(link["basis"] == event["basis"] and link["rule"] == "|".join(event["codes"])
+             and link["review"] == ("yes" if event["review"] else "no"), where+" decision evidence")
+        for attr, expected in event["trace"].items():
+            if attr in link:
+                need(link[attr] == str(expected), where+" incorrect evidence "+attr)
+        original_empty[k] += not link["raw"]
+        touched[k] += link["raw"] != link["normalized"]
+        if link["review"] == "yes":
+            to_review[k].add(line)
+        stays = link["action"] != "merge"
+        if stays and any(c in event["codes"] for c in ("not_applicable","unexpected_value")):
+            need(not link["output_value"], where+" inactive value retained")
+            inactive[k] += 1
+        if k in nums:
+            agg = metric_ledger[k, link["metric"], link["target_unit"], link.get("stat_role") or "value"]
+            agg["source_rows"] += 1
+            agg["source_blank"] += not link["normalized"]
+            agg["source_review"] += link["review"] == "yes"
+            for tag, name in [("decode_storage","decoded"),("convert","converted"),("invalid_qc","invalid_qc"),("out_of_range","out_of_range")]:
+                agg["source_"+name] += tag in event["codes"]
+            if stays:
+                agg["retained"] += 1
+                agg["blank"] += not link["output_value"]
+                if link["output_value"] and Fraction(link["output_value"]) == 0:
+                    agg["zero"] += 1
+                    agg["rounded_to_zero" if link.get("unrounded") else "exact_zero"] += 1
         need(
             r["names"][k] == src
             and link["action"] == r["decision"]
@@ -128,6 +183,11 @@ def reconcile(dest, p, layout, data, paths, snapshot=None):
         if k in nums and link["normalized"]:
             base = nums[k]
             rule = {**base, **base.get("rules", {}).get(r["out"].get(base.get("by")), {})}
+            for sel, roles in rule.get("role_by", {}).items():
+                rule["role"] = roles.get(r["out"][sel], rule.get("role", "value"))
+            store=rule.get("storage",{})
+            if isinstance(store,dict) and "by" in store:
+                need(link["storage_code"]==r["out"][store["by"]],where+" storage code differs")
             ev = r["events"][k]
             exact = revalue(ev, rule, link["normalized"], where)
             written = Fraction(link["normalized"])
@@ -175,12 +235,30 @@ def reconcile(dest, p, layout, data, paths, snapshot=None):
     )
     for _, f in flags:
         j = int(f["output_row"])
+        ref = responsible[j]
+        orig = actual_rows[ref]
+        need(json.loads(f["clean_record"]) == final[j] and json.loads(f["raw_record"]) == sources_in[ref], "review snapshot mismatch")
+        need(json.loads(f["origins"]) == [[rows[i]["source"],rows[i]["line"]] for i in orig["from_rows"]], "review sources mismatch")
+        expected_values={k:rational(orig["events"][k]["trace"].get("unrounded",orig["out"][k])) for k in nums if orig["out"][k]}
+        need({k:rational(v) for k,v in json.loads(f["exact_values"]).items()}==expected_values, "review exact value differs")
         need(
             responsible[j] == (f["source"], int(f["source_row"])) and f["reason"].strip(),
             "review origin or reason",
         )
         need("|".join(dict.fromkeys(issues[j])) == f["issues"], "review reasons")
     report = (dest / paths["report"]).read_text("utf8")
+    dimensions = ("field","metric","unit","role")
+    need(len(stats["metrics"]) == len(metric_ledger), "metric coverage")
+    for j, g in enumerate(stats["metrics"]):
+        key = tuple(g[c] for c in dimensions)
+        need(key in metric_ledger, "missing metric " + str(key))
+        m = metric_ledger.pop(key)
+        names = "source_rows source_decoded source_converted source_invalid_qc source_out_of_range source_review source_blank retained blank exact_zero".split()
+        need(all(g[c] == m[c] for c in names+["zero","rounded_to_zero"]), "metric counts " + str(key))
+        if j < 80:
+            label = " / ".join(str(g[c] or "—").replace("|","&#124;").replace("\n"," ").replace("\r"," ").replace("<","&lt;")
+                               for c in ("field","metric","role","unit"))
+            need("|"+label+"|"+"|".join(str(m[c]) for c in names)+"|" in report, "displayed metric counts "+str(key))
     need(
         f"状态 {stats['status']}。" in report
         and f"输出 {len(main)} 行" in report
@@ -213,6 +291,12 @@ def reconcile(dest, p, layout, data, paths, snapshot=None):
             k + " blank, zero or denominator",
         )
         need(m["blank_rate"] == (blanks / len(main) if main else None), k + " blank rate")
+        eligible = len(main) - inactive[k]
+        missed = blanks - inactive[k]
+        need(m["applicable"] == eligible and m["applicable_blank"] == missed
+             and m["applicable_blank_rate"] == (missed / eligible if eligible else None), k+" applicable rate")
+        need(m["input_blank"] == original_empty[k] and m["review"] == len(to_review[k])
+             and m["changed_before_merge"] == touched[k], k+" input or review totals")
         name = k.replace("|", "&#124;").replace("\n", " ").replace("\r", " ").replace("<", "&lt;")
         cells = visible[i].strip("|").split("|")
         pct = f"{blanks / len(main):.2%}" if main else "无分母"
@@ -235,6 +319,7 @@ def reconcile(dest, p, layout, data, paths, snapshot=None):
         retained_rows=len(main),
         review_rows=len(flags),
         inverse_unit_checks=numeric,
+        metric_groups_checked=len(stats["metrics"]),
         independently_parsed_simple_numbers=direct,
         other_numeric_forms_for_spot_checks=numeric - direct,
     )

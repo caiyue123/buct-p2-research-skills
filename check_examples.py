@@ -54,6 +54,20 @@ def check_clean(entry):
                 path.write_bytes(original)
         run("verify", out, "--against", source)
 
+        second = Path(td) / "series"
+        run("run", entry / "example/series/plan.json", entry / "example/series/input", second, "--verify")
+        stats = json.loads((second / "summary.json").read_bytes())
+        if (stats["input_rows"], stats["output_rows"], stats["review_rows"]) != (11, 10, 5):
+            raise AssertionError("Check the storage and QC example")
+        if stats["conflict_groups"] != 1 or len(stats["rounding_conflicts"]) != 1:
+            raise AssertionError("A real conflict was lost during rounding")
+        with (second / "results/measurements.csv").open(encoding="utf8", newline="") as f:
+            rows = list(csv.DictReader(f))
+        if [r["v"] for r in rows[:4]] != ["20.00", "10.00", "20.00", "20.00"]:
+            raise AssertionError("Temperature, spread or duplicate handling")
+        if rows[5]["v"] or rows[6]["v"] != "0.00" or rows[-1]["v"] != "25.00":
+            raise AssertionError("Missing, true zero or statistic-specific limit")
+
 
 def check_plots(entry):
     """Exercise real result bindings without loading the rendering dependencies."""

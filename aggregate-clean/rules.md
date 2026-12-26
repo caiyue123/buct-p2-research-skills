@@ -1,6 +1,35 @@
 # plan.json 速查
 
+普通工单常用 basis（必填，写原件出处）、sources、key、fields（键、分组、单位、标记）、values（量值）。case.json 已正确声明 sources、keys 时可省略对应配置。规则保存为 JSON，倍率和小数写成字符串。
+
+**逐指标长表**可以直接读附表，省去手抄。例中 unit_limits.csv 的表头为 species,unit_to,ceiling，按 species 映射到测量表中规范后的 ion 列。选择明确对应的列，文件名、阈值、空因和授权以实际工单为准。
+
+```json
+{
+  "basis":"工单 1–3，字典和单位附表",
+  "sources":["records.csv"], "key":["site","ion","stat"], "merge":true,
+  "compare":["v","u","mark"], "blank_by_reason":true,
+  "fields":{"site":{"strip":true},"u":{"map":{"μg":"ug"}},"stat":{"lower":true},"mark":{"review":{"H":"仪器标记，保留待读"}}},
+  "values":{"v":{"by":"ion","unit":"u","units":{"mg":1000},
+     "role_by":{"stat":{"sd":"sd","se":"se"}},"missing":{"ND":"未检测"},
+     "codes":{"ug":{"-999":"登记缺测"}},"min":0,"strip":true,"minus":true}},
+  "rule_tables":[{"path":"unit_limits.csv","field":"v","bind":true,
+     "rename":{"species":"metric","unit_to":"target_unit","ceiling":"max"}}]
+}
+```
+
+- `bind:true` 按行生成规则，从附表读取标准列名或 rename 指定的原列→标准列。可绑定 metric、target_unit、min、max、range、role、integer、places、rounding、min_open、max_open、source_unit 配合 scale（可带 pre 和 offset）、missing_code 配合 source_unit 和 missing_reason。与同一指标已写的参数矛盾会停止。未绑定的文字规则要另读。没有此选项时只对照，不自动载入。直接写 `"by":"ion","rules":{"Na":{"target":"ug","max":80}}` 也可以。
+- `role_by` 的选择列为规范文本。未匹配时用基础 role（默认 value）。sd、se、error 用基本量倍率绝对值，variance 用其平方，均不平移且负值无效。只有字典明确基本量倍率和对应单位标签时才使用，已给方差专用倍率不要再次平方。条件缺失码先于负值检查。
+- 同因登记缺失和同样的结构性不适用均可按含义比较时，用 `"blank_by_reason":true`。此时不适用的离散量不会因相邻值的原单位写法不同而发生冲突。未决坏值仍保留原串比较。质量界限、精确键、双列 checks 和 near 默认看舍入前的规范值。工单若按显示值比较，按需在单个 checks 或 near 写 `"use_display":true`，判重单独用顶层 `compare_rounded`。
+
 先看[可运行的短例](example/plan.json)和[字典模板](example/input/dictionary.csv)。计划为 UTF-8 JSON，键名精确匹配。小数、比例、编号写字符串，常数允许整数，禁止二进制浮点配置。未列出的元数据原样透传，测量列全部放 `values`。例中转换仅在对应工单明示时启用。
+
+**存储解码和质控**。以下均在单个测量列的规则中指定。例中编码名和动作须换成原工单授权的内容。
+
+- 先在规范后的原单位按未换算数值判 `codes`，仅部分指标有此码时放在各自的 rules 子项内。然后 `storage` 解码，再用 `units` 换单位。恒定存储倍率可写 `"storage":"0.01"`。逐行编码可写 `"storage":{"by":"mode","rules":{"raw":1,"x100":"0.01","biased":{"pre":-10,"scale":"1/100"}}}`。以规范后的文本列 mode 选解码式，普通模式也须列出。编码未知留空待核。倍率都指恢复方向，不能同时在 storage 和 units 重复计入。解码可含独立偏移，只有工单明确要求时才对误差分量这样做。逐格表 store_pre、store_scale、store_offset 和 decoded 可反算，分数是精确表示。
+- `"invalid_if":{"qc":["FAIL","VOID"]}` 只在规范后的文本质控标记命中时将该格判为无效、留空、复核。多条件须同时成立。此动作优先于登记缺失，仅提示、不作废时改在 fields 的标记列设 review。结构性不适用 `inactive` 先于两者。
+- 例如下限违规留空、上限只标记，设 `"min":0,"min_action":"blank","max":"99.5","max_action":"flag"`。min_action 与 max_action 分别优先于通用 range。只对均值和中位数检查上限，可再写 `"max_when":{"stat":["mean","median"]}`。min_when 同理，使用规范后的文本标签。选择条件只限制该侧，避免把估计值的阈值套给离散量。
+- JSON 文件路径、数组位置、类型与自定义交付见[适配说明](adapt.md)。非物理条件、分组优先级、从附注取数等规则不能直接表示时保留实际的适配脚本。
 
 ## 1　先对齐输入和键
 
@@ -40,7 +69,7 @@
 
 - 两个量的和与阈值比较时设 `"checks":[{"left":"x","right":"y","scale":-1,"offset":"1.2","op":">","basis":"两量合计超过 1.2"}]`。等价于 x > 1.2 − y。原值均保留，触发时报告显示精确和。
 
-- `"checks":[{"left":"p","op":">","right":"g","scale":"0.01","offset":"0.01","basis":"工单的筛查依据"}]`。在最终规范数值上比较 p 与 g × scale + offset。任一为空跳过，零正常参与，触发仅标记。可用 >、>=、<、<=，选用 `"when":{"metric":"M"}` 限定范围。若要求舍入前筛查或查源量纲，请单独适配。
+- `"checks":[{"left":"p","op":">","right":"g","scale":"0.01","offset":"0.01","basis":"工单的筛查依据"}]`。比较规范量 p 与 g × scale + offset。任一为空跳过，零正常参与，触发仅标记。可用 >、>=、<、<=，选用 `"when":{"metric":"M"}` 限定范围。若要检查源量纲请单独适配。
 - 近似复核用 `"near":{"field":"v","within":["site","metric","unit"],"distance":"0.01","basis":"同指标容差"}`。按块比较绝对差，双向标记，不自动合并。超过一万对需分块。
 - `"probes":[{"source":"a.csv","row":2,"field":"v","value":"0","unit":"mg","review":false,"basis":"原始零"}]`。来自独立手算，不写标准答案。row 按含表头的物理起始行，source 默认首文件。review 判断归并后整行，reason 判断源字段的规则码，如 invalid_number、out_of_range、missing:未检测。decision 可以检查 keep、merge、duplicate 或 conflict。替换数据时交付版计划按原行内容重定位检查点，无法唯一定位则撤下并记录。字典和工单变更须从未绑定的新计划开始。
 - `rule_notes` 仅写长期有效的规则。`notes` 写当批说明，`limitations` 列明待核问题，三者均为字符串数组。使用交付计划重跑而数据文件变动时，上批说明与未决项转存至 lock.previous_batch。此前的未决项仍提示重新核对。不要把行号、单项数值或计数写进长期规则。
@@ -53,7 +82,7 @@
 - `source_unit`、`target_unit` 或 `canonical_unit`，源单位下的数值码 `missing_code`。比例 `scale` 与可选的 `pre`、`offset` 采用前述换算式，比较实际斜率与总平移。
 - `min`、`max`、`min_open`、`max_open`、`integer`、`role`、`range`、`places` 与 `rounding` 对照上述计划选项。布尔值为 true 或 false，range 取 flag 或 blank。只比对有定义的非空列，未识别的说明与脚注仍需阅读。
 
-不同表头可在计划中指定 `"rule_tables":[{"path":"逐指标.tsv","field":"value","rename":{"指标":"metric","原单位":"source_unit","标准单位":"target_unit","倍率":"scale"}}]`。没有 field 列且整表仅适用一个测量列时才能指定固定 field。可设 encoding、delimiter。工具只检查，不用附表自动填计划。若报告不支持某行，回到原件确认语义和单位，补充映射或逐条记录判断。无法唯一确定时保留疑点。
+不同表头可在计划中指定 `"rule_tables":[{"path":"逐指标.tsv","field":"value","rename":{"指标":"metric","原单位":"source_unit","标准单位":"target_unit","倍率":"scale"}}]`。没有 field 列且整表仅适用一个测量列时才能指定固定 field。可设 encoding、delimiter。默认仅检查，明确加 bind 后才采用支持的参数。若报告不支持某行，回到原件确认语义和单位，补充映射或逐条记录判断。无法唯一确定时保留疑点。
 
 ## 4　拆分复合统计格
 
@@ -77,7 +106,9 @@
 
 可选文本列在字典中允许无注记时，`"fields":{"grade":{"empty_meaning":"原表未标等级"}}` 可说明其空白含义。不要把该说明用于必填项或遮盖损坏。报告按保留行统计各类空白，列出受归并影响的计数。整格缺失在多个字段中都可能计入，不应跨字段加总当作独立样本。
 
-## 5　复跑与更新
+## 5　读报告和更新
+
+summary.json 中 fields 的 blank_rate 以全部成品行为分母，applicable_blank_rate 只看适用的行，分母为零时给 null。metrics 同时列出各字段、指标、角色与目标标签组合的源格数、解码、换算、质控作废、越界、待核及成品空白与真零数。事件可重叠，不能相加作为受影响行数。review_categories 按具体原因列出主表行号。复合格分拆后来源格数可少于映射条数，按每个应去的列检查。
 
 在交付目录执行 `python -B code/clean.py verify . --against 原输入目录`。核对输入、计划、代码和实际文件，定位首处差异。附加文件若列在 unverified_extras，须另行验证。若仅重排行，旧检查点按原始行内容定位。每个来源的全部记录及出现次数不变时，按原先已核实的等价组更新首条位置。撤下无法唯一定位的检查点会记入报告，需要重选。新增类别、变更单位或变更工单要重新对照原表，不能用一次复跑代替。
 

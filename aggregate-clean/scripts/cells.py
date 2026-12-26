@@ -30,8 +30,8 @@ OPS = {
 FORM = "strip fold minus group comma power parens".split()
 TEXT = "upper lower map digits pad tail_digits suffix allowed pattern date hour required review invalid empty_meaning".split()
 MEASURE = (
-    "unit target units source_unit inline by rules role integer missing review_missing codes "
-    "min max min_open max_open range blank_unit places rounding inactive inactive_literals levels"
+    "unit target units source_unit inline by rules role role_by integer missing review_missing codes storage invalid_if null_reason "
+    "min max min_open max_open min_action max_action min_when max_when range blank_unit places rounding inactive inactive_literals levels"
 ).split()
 
 
@@ -217,6 +217,10 @@ def affine(cfg, spread=False):
     return (0, abs(f), 0) if spread else (frac(e.get("pre", 0)), f, frac(e.get("offset", 0)))
 
 
+def matches(when, row):
+    return all(row[k] in (v if isinstance(v, list) else [v]) for k, v in when.items())
+
+
 def validate_rule(r, name, number=True):
     only(r, FORM + MEASURE + ["basis"] if number else TEXT + ["strip", "fold", "minus", "basis"], name)
     need(r.get("fold") is None or r["fold"] in FOLD, "unknown fold for " + name)
@@ -265,6 +269,19 @@ def validate_rule(r, name, number=True):
             re.compile(r["pattern"], flags=re.ASCII)
         return
     need(not (r.get("group") and r.get("comma")), "decimal comma conflicts with thousands grouping")
+    if "storage" in r:
+        s=r["storage"]
+        if isinstance(s,dict) and "by" in s:
+            only(s, ["by","rules"], "storage")
+            need(isinstance(s["by"],str) and isinstance(s.get("rules"),dict) and s["rules"], "storage needs a text column and decoding rules")
+            for opt in s["rules"].values():affine(opt)
+        else:
+            affine(s)
+    for cond in ("invalid_if","min_when","max_when"):
+        if cond in r:
+            need(isinstance(r[cond],dict) and r[cond] and all(
+                isinstance(v,str) or (isinstance(v,list) and v and all(isinstance(x,str) for x in v))
+                for v in r[cond].values()),cond+" must map text fields to one or more codes")
     for name2 in ("units", "rules", "missing", "codes", "inactive"):
         need(isinstance(r.get(name2, {}), dict), name + "." + name2 + " must be an object")
     need(all(isinstance(x, dict) for x in r.get("rules", {}).values()), "metric rules must be objects")
@@ -274,10 +291,21 @@ def validate_rule(r, name, number=True):
         "inactive_literals also need inactive",
     )
     for bound in ("min", "max"):
-        need(not r.get(bound + "_open") or bound in r, name + " open bound has no limit")
+        declared = bound in r or bool(r.get("rules"))
+        need(not r.get(bound + "_open") or declared, name + " open bound has no limit")
+        need(bound+"_when" not in r or declared, name+" conditional bound has no limit")
+        need(bound+"_action" not in r or (declared and r[bound+"_action"] in ("flag","blank")),
+             name+" specify the bound and action flag or blank")
     need(r.get("range", "flag") in ("flag", "blank"), "range must be flag or blank")
     need(r.get("blank_unit", "target") in ("target", "source", "clear"), "unknown blank_unit")
-    need(r.get("role", "value") in ("value", "sd", "se", "error"), "invalid role")
+    roles = ("value", "sd", "se", "error", "variance")
+    need(r.get("role", "value") in roles, "invalid role")
+    if "role_by" in r:
+        sel = r["role_by"]
+        need(isinstance(sel,dict) and len(sel)==1 and isinstance(next(iter(sel.values())),dict),
+             "role_by expects one text selector mapped to statistic codes and roles")
+        need(next(iter(sel.values())) and all(x in roles for x in next(iter(sel.values())).values()),
+             "role_by: allowed value, sd, se, error, variance")
     if "levels" in r:
         need(
             isinstance(r["levels"], dict)
@@ -324,7 +352,8 @@ def validate_rule(r, name, number=True):
         t = affine(spec)
         need(u and (u != r.get("target") or t == (0, 1, 0)), "nonidentity target unit")
     for unit, codes in r.get("codes", {}).items():
-        need(unit in {r.get("target", ""), *r.get("units", {})}, "unknown unit for missing code " + unit)
+        need(unit in {r.get("target", ""), *r.get("units", {})}, "unknown unit for missing code " + unit
+             + " in " + name + ". Place codes only in the metric rules that use this source unit.")
         need(
             isinstance(codes, dict) and len({decimal(k) for k in codes}) == len(codes),
             "source codes require unique numeric keys per unit",
@@ -344,9 +373,11 @@ def validate_rule(r, name, number=True):
             "missing code needs a reason",
         )
     need(isinstance(r.get("review_missing", []), list), "review_missing is a list of reasons")
+    need("null_reason" not in r or (isinstance(r["null_reason"],str) and r["null_reason"].strip()),
+         "null_reason needs a stated meaning in the source dictionary")
 
 
-def measure(raw, r, unit, unit_rule, row):
+def measure(raw, r, unit, unit_rule, row, json_null=False):
     """Return (cell, output-unit, events, review, conversion-evidence)."""
     token = normalize(raw, r)
     target = r.get("target", "")
@@ -354,6 +385,8 @@ def measure(raw, r, unit, unit_rule, row):
     if not r.get("unit"):
         unit = r.get("source_unit", "" if r.get("inline") else target)
     doc = dict(source_unit=unit, target_unit=target)
+    if r.get("role", "value") != "value":
+        doc["stat_role"] = r["role"]
     missing = r.get("missing", {})
     codes = []
     review = False
@@ -373,6 +406,14 @@ def measure(raw, r, unit, unit_rule, row):
         if token in r.get("inactive_literals", [""]):
             return blank("not_applicable", False)
         return blank("unexpected_value")
+    if json_null:
+        if unit not in rules:
+            codes.append("unknown_unit")
+            review = True
+        if r.get("invalid_if") and matches(r["invalid_if"],row):
+            doc["invalid_flags"]=", ".join(k+"="+row[k] for k in r["invalid_if"])
+            return blank("invalid_qc")
+        return absent(r["null_reason"]) if "null_reason" in r else blank("missing:JSON null")
     if token in r.get("levels", {}):
         doc["level"] = token
         token = str(r["levels"][token])
@@ -406,6 +447,10 @@ def measure(raw, r, unit, unit_rule, row):
     if unit not in rules:
         codes.append("unknown_unit")
         review = True
+    invalid=r.get("invalid_if",{})
+    if invalid and matches(invalid,row):
+        doc["invalid_flags"]=", ".join(k+"="+row[k] for k in invalid)
+        return blank("invalid_qc")
     if token in missing:
         return absent(missing[token])
     if not token:
@@ -421,18 +466,37 @@ def measure(raw, r, unit, unit_rule, row):
         if x == decimal(literal):
             doc["code"] = literal
             return absent(why)
+    decoded = Fraction(x)
+    if "storage" in r:
+        transform = r["storage"]
+        if isinstance(transform,dict) and "by" in transform:
+            marker = row[transform["by"]]
+            doc["storage_code"] = marker
+            if marker not in transform["rules"]:
+                return blank("unknown_storage")
+            transform = transform["rules"][marker]
+        d,e,f = affine(transform)
+        decoded=(decoded+d)*e+f
+        doc.update(store_pre=str(d),store_scale=str(e),store_offset=str(f),decoded=str(decoded))
+        if (d,e,f)!=(0,1,0):
+            codes.append("decode_storage")
     spread = r.get("role", "value") != "value"
     a, b, c = affine(rules[unit], spread)
+    if r.get("role") == "variance":
+        b = b * b
     doc.update(pre=str(a), scale=str(b), offset=str(c))
-    exact = (Fraction(x) + a) * b + c
-    if spread and x < 0:
+    if spread:
+        doc["stat_role"] = r["role"]
+    exact = (decoded + a) * b + c
+    if spread and decoded < 0:
         return blank("negative_" + r["role"])
     if r.get("integer") and exact.denominator != 1:
         return blank("not_integer")
-    if ("min" in r and (exact < frac(r["min"]) or (r.get("min_open") and exact == frac(r["min"])))) or (
-        "max" in r and (exact > frac(r["max"]) or (r.get("max_open") and exact == frac(r["max"])))
-    ):
-        low = "min" in r and exact <= frac(r["min"]) and (exact < frac(r["min"]) or r.get("min_open"))
+    low = "min" in r and matches(r.get("min_when",{}),row) and (
+        exact < frac(r["min"]) or (r.get("min_open") and exact == frac(r["min"])))
+    high = "max" in r and matches(r.get("max_when",{}),row) and (
+        exact > frac(r["max"]) or (r.get("max_open") and exact == frac(r["max"])))
+    if low or high:
         bound = "min" if low else "max"
         doc["boundary"] = str(r[bound])
         doc["relation"] = (
@@ -442,7 +506,7 @@ def measure(raw, r, unit, unit_rule, row):
             doc["tested"] = present(exact, {})
         except ValueError:
             doc["tested"] = str(exact)
-        if r.get("range") == "blank":
+        if r.get(bound+"_action",r.get("range")) == "blank":
             return blank("out_of_range")
         codes.append("out_of_range")
         review = True

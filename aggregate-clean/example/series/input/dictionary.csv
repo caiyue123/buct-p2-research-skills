@@ -1,0 +1,8 @@
+field,type,rule,digits
+id,id,可折叠全角数字，保留三位,3
+metric,key,T 温度或 L 长度,
+stat,key,mean 均值或 sd 标准差,
+v,number,允许全角数字和数学负号，ND 表示未检测，置空免核。保留零,
+u,unit,只有工单及上下限表内列明的单位合法。空值仍写已知的目标单位,
+store,text,仅记录来源编码，不参与判重,
+qc,flag,ok 常规，bad 使 v 留空待核,

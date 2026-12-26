@@ -17,6 +17,7 @@ import engine
 import report
 from cells import need
 from files import (
+    bind_rules,
     compact,
     context,
     declared,
@@ -35,7 +36,7 @@ from files import (
     write_json,
 )
 
-MODULES = "clean cells files engine contract report audit".split()
+MODULES = "clean cells files engine contract report audit records".split()
 
 
 def make_context(case, paths, counts, root):
@@ -54,6 +55,13 @@ def make_context(case, paths, counts, root):
     requested = json.dumps(read_json(root / "plan.json").get("result", {}))
     ctx["source_files"] = list(counts["sources"])
     ctx["source_counts"] = counts["sources"]
+    manifest = read_json(root / "run.json").get("inputs")
+    need(isinstance(manifest,dict) and set(counts["sources"]) <= set(manifest),
+         "runtime manifest missing source hashes")
+    ctx["source_manifest"] = [
+        dict(file=name, path=name, source=name, sha256=manifest[name], rows=item["input"], **item)
+        for name,item in counts["sources"].items()
+    ]
     for key in ("review", "lineage", "table", "groups"):
         if key not in roles and "$" + key + "_records" not in requested:
             continue
@@ -89,6 +97,7 @@ def build_from_source(p, source, dest, stage, snapshot):
         shutil.copyfile(f, to)
         need(digest(to) == digest(f), "source changed during capture")
     need(case == read_json(snapshot / "case.json"), "case changed")
+    bind_rules(snapshot, p)
     layout = setup(snapshot, case, p)
     p["key"] = layout[1]
     pin_inputs(p, layout, snapshot)
@@ -128,7 +137,7 @@ def build_from_source(p, source, dest, stage, snapshot):
     if stage:
         return dict(stage=True, manual=inspection["manual"], counts=observations)
     ctx = make_context(case, paths, counts, dest)
-    obj = contract.bind(spec, ctx, p.get("result", {}))
+    obj = contract.bind(spec, ctx, p.get("result", {}),p.get("exact_result",False))
     write_json(dest / "result.json", obj)
     manual = contract.validate(case, dest, ctx)
     verification = dict(
@@ -137,6 +146,8 @@ def build_from_source(p, source, dest, stage, snapshot):
         checks=observations,
         probes=len(inspection["probes"]),
         manual_contract=manual,
+        balance={k:counts[k] for k in ("input_rows","output_rows","merged","duplicate_groups","conflict_groups","review_rows","near_pairs")},
+        review_causes={k:len(v) for k,v in counts["review_categories"].items()},
         paths=paths,
     )
     write_json(dest / "verification.json", verification)
@@ -303,6 +314,9 @@ def main():
 
 
 if __name__ == "__main__":
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure") and not stream.isatty():
+            stream.reconfigure(encoding="utf-8")
     try:
         print(json.dumps(main(), ensure_ascii=False, indent=None if "--brief" in sys.argv else 2))
     except (ValueError, KeyError, OSError, TypeError, ArithmeticError, csv.Error) as exc:

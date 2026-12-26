@@ -1,5 +1,6 @@
 """Write cell lineage, per-retained-row decisions and field-level quality counts."""
 
+import json
 from collections import Counter, defaultdict
 from fractions import Fraction
 
@@ -30,7 +31,7 @@ LINK = [
     "offset",
     "component",
 ]
-REVIEW = ["source", "source_row", "output_row", "reason", "issues"]
+REVIEW = ["source", "source_row", "output_row", "reason", "issues","key","raw_record","clean_record","exact_values","origins"]
 WHY = dict(
     unparsed="复合单元格不符合指定结构，需对照原件",
     blank="字段空缺",
@@ -41,6 +42,8 @@ WHY = dict(
     unrecognized="字典未收录的代码",
     incomplete="主键不完整或不合法，未合并",
     invalid_number="数值残损或格式无法确认",
+    invalid_qc="工单规定质控失败，本格留空复核",
+    unknown_storage="存储编码未定义，本格留空复核",
     out_of_range="数值越界，检查上下限",
     unknown_unit="单位未知或不适用于该指标",
     unknown_metric="指标未定义，无法确定规则",
@@ -49,9 +52,10 @@ WHY = dict(
     needs_rounding_rule="缺少非终止小数的取舍规则",
     precision_limit="精确结果超出支持范围",
     unexpected_value="按规则不适用的位置出现实值",
-    negative_error="负误差",
+    negative_error="绝对离散量为负",
     negative_sd="负标准差",
     negative_se="负标准误",
+    negative_variance="负方差",
     censored="含限值符号，保留原式，不能当作实测",
     duplicate="同键等价，未获授权归并",
     conflict="同键冲突，整组保留",
@@ -72,7 +76,15 @@ def exact_label(ratio):
 def describe(row, p, out_lines, related):
     why = []
     units = defaultdict(list)
+    malformed = set()
     for col, code in row["issues"]:
+        if code == "unparsed":
+            src = row["names"][col]
+            if src not in malformed:
+                malformed.add(src)
+                fields = [k for k, name in row["names"].items() if name == src]
+                why.append(f"{src} 整格结构无法解析，{', '.join(fields)} 全部留空复核，原串 {row['raw'][col]!r}")
+            continue
         msg = WHY.get(code, code)
         event = row["events"].get(col, {})
         trace = event.get("trace", {})
@@ -103,6 +115,7 @@ def describe(row, p, out_lines, related):
             "negative_error",
             "negative_sd",
             "negative_se",
+            "negative_variance",
             "not_integer",
             "censored",
             "needs_rounding_rule",
@@ -116,6 +129,10 @@ def describe(row, p, out_lines, related):
                 msg += "，已知单位 " + row["out"][unit]
         elif code.startswith("qc:"):
             msg = "质控标记待核，" + code[3:]
+        elif code == "invalid_qc":
+            msg += "，" + trace["invalid_flags"]
+        elif code == "unknown_storage":
+            msg += "，编码 " + repr(trace["storage_code"])
         elif code.startswith("missing:"):
             msg = "缺失，" + ("意外空白" if code == "missing:blank" else code[8:])
         elif code == "unknown_unit":
@@ -128,8 +145,11 @@ def describe(row, p, out_lines, related):
             check = p["checks"][int(i)]
             a, b = check["left"], check["right"]
             x, y = row["out"][a], row["out"][b]
+            if not check.get("use_display"):
+                x = exact_label(row["events"][a]["trace"].get("unrounded", x))
+                y = exact_label(row["events"][b]["trace"].get("unrounded", y))
             if frac(check.get("scale", 1)) == -1:
-                total = present(frac(x) + frac(y), {})
+                total = exact_label(frac(x) + frac(y))
                 msg = f"合计超限，{a}+{b} = {x} + {y} = {total} {check['op']} {check.get('offset', 0)}，{check['basis']}"
             else:
                 msg = f"跨列筛查触发，{a}={x} {check['op']} {trace['limit' + i]}，参照 {b}={y}，{check['basis']}"
@@ -137,6 +157,8 @@ def describe(row, p, out_lines, related):
             other = int(code.split(":")[1]) - 1
             msg = f"近似候选，详见主表第 {out_lines[other]} 行，仅复核"
         val = f"，原串 {row['raw'][col]!r}" if col in row["raw"] else ""
+        if row.get("raw_types",{}).get(row["names"].get(col))=="null":
+            val = "，原值为 JSON null"
         why.append(f"{col} {msg}{val}")
     for (u, raw), affected in units.items():
         why.append(f"{u} 单位未知或与指标不符，原串 {raw!r}，影响字段 {', '.join(affected)}")
@@ -163,6 +185,17 @@ def link_row(row, k, actual, out_line):
         info.setdefault(field, ev["trace"].get(field, ""))
     if "unrounded" in ev["trace"]:
         info["unrounded"] = ev["trace"]["unrounded"]
+    if "stat_role" in ev["trace"]:
+        info["stat_role"] = ev["trace"]["stat_role"]
+    for attr in ("storage_code","store_pre","store_scale","store_offset","decoded","invalid_flags"):
+        if attr in ev["trace"]:
+            info[attr]=ev["trace"][attr]
+    if "pointers" in row:
+        info["source_pointer"]=row["pointers"][row["names"][k]]
+        info["raw_type"]=row["raw_types"][row["names"][k]]
+        kind = info["raw_type"]
+        info["raw_json"] = ("null" if kind=="null" else
+            json.dumps(info["raw"],ensure_ascii=False) if kind=="string" else info["raw"])
     return info
 
 
@@ -185,7 +218,13 @@ def artifacts(p, layout, data, dest, paths):
                 yield link_row(r, k, table[i], lines[i])
 
     rounded = any("unrounded" in row["events"][k]["trace"] for row in rows for k in values)
-    write_table(dest / paths["lineage"], LINK + (["unrounded"] if rounded else []), links())
+    has_roles = any("stat_role" in r["events"][k]["trace"] for r in rows for k in values)
+    extra = (["unrounded"] if rounded else []) + (["stat_role"] if has_roles else [])
+    if any("pointers" in r for r in rows):
+        extra += ["source_pointer","raw_type","raw_json"]
+    if any("storage" in rule or "invalid_if" in rule or any("storage" in sub or "invalid_if" in sub for sub in rule.get("rules",{}).values()) for rule in values.values()):
+        extra += ["storage_code","store_pre","store_scale","store_offset","decoded","invalid_flags"]
+    write_table(dest / paths["lineage"], LINK + extra, links())
     # Build one bounded comparison per group. Avoid quadratic output for large conflict sets.
     related = {}
     for g in groups:
@@ -213,6 +252,8 @@ def artifacts(p, layout, data, dest, paths):
         for i in g["members"]:
             related[i] = comparison
     flagged = []
+    def compact(value):
+        return json.dumps(value,ensure_ascii=False,separators=(",",":"))
     for i, r in enumerate(kept):
         sources = [rows[j] for j in r["from_rows"] if rows[j]["issues"]]
         if not sources:
@@ -230,6 +271,12 @@ def artifacts(p, layout, data, dest, paths):
                 source=r["source"],
                 source_row=r["line"],
                 output_row=lines[i],
+                key=compact(dict(zip(keys,r["key"]))),
+                raw_record=compact({r["names"][k]:v for k,v in r["raw"].items()}),
+                clean_record=compact(table[i]),
+                exact_values=compact({k:exact_label(r["events"][k]["trace"].get("unrounded",r["out"][k]))
+                                     for k in values if r["out"][k]}),
+                origins=compact([[rows[j]["source"],rows[j]["line"]] for j in r["from_rows"]]),
                 reason=" | ".join(reasons),
                 issues="|".join(dict.fromkeys(issues)),
             )
@@ -269,6 +316,8 @@ def blank_label(row, k, p):
     for code in codes:
         if code == "not_applicable":
             reasons.append("结构性不适用")
+        elif code == "json_null":
+            reasons.append("JSON null")
         elif code.startswith("missing:") and "split_literal" not in codes:
             reasons.append("意外空白" if code == "missing:blank" else code[8:])
         elif code == "unit_unresolved":
@@ -284,6 +333,11 @@ def blank_label(row, k, p):
             .get("empty_meaning", "源字段空白" if not raw else "按字典规范为空")
         )
     return "、".join(dict.fromkeys(reasons))
+
+
+def stratum(col, ev):
+    tr = ev["trace"]
+    return (col, tr.get("metric", ""), tr.get("target_unit", ""), tr.get("stat_role","value"))
 
 
 def metrics(p, layout, data, art, inspection):
@@ -308,13 +362,26 @@ def metrics(p, layout, data, art, inspection):
         causes = Counter()
         before_labels = Counter(blank_label(r, col, p) for r in rows if not r["out"][col])
         after_labels = Counter()
+        inactive = 0
+        if col in values:
+            for r in rows:
+                ev = r["events"][col]
+                g = by_metric[stratum(col,ev)]
+                g["source_rows"] += 1
+                g["source_decoded"] += "decode_storage" in ev["codes"]
+                g["source_converted"] += "convert" in ev["codes"]
+                g["source_invalid_qc"] += "invalid_qc" in ev["codes"]
+                g["source_out_of_range"] += "out_of_range" in ev["codes"]
+                g["source_review"] += bool(ev["review"])
+                g["source_blank"] += not r["out"][col]
         for i, r in enumerate(kept):
             ev = r["events"][col]
+            inactive += bool({"not_applicable","unexpected_value"}.intersection(ev["codes"]))
             if not table[i][col]:
                 causes["|".join(ev["codes"])] += 1
                 after_labels[blank_label(r, col, p)] += 1
             if col in values:
-                label = (col, ev["trace"].get("metric", ""), ev["trace"].get("target_unit", ""))
+                label = stratum(col, ev)
                 by_metric[label]["retained"] += 1
                 if not table[i][col]:
                     by_metric[label]["blank"] += 1
@@ -339,7 +406,9 @@ def metrics(p, layout, data, art, inspection):
             before_merge_reasons=dict(before_labels),
             after_merge_reasons=dict(after_labels),
             review=counts_review,
-            applicable=total - sum("not_applicable" in r["events"][col]["codes"] for r in kept),
+            applicable=total - inactive,
+            applicable_blank=blank - inactive,
+            applicable_blank_rate=(blank - inactive) / (total - inactive) if total > inactive else None,
         )
     masked = []
     for group in groups:
@@ -395,6 +464,8 @@ def metrics(p, layout, data, art, inspection):
         review_rows=len(flagged),
         review_categories={k: sorted(v) for k, v in sorted(categories.items())},
         duplicate_groups=len(groups),
+        exact_duplicate_groups=sum(g["decision"] != "conflict" for g in groups),
+        merged_groups=sum(g["decision"] == "merge" for g in groups),
         conflict_groups=sum(g["decision"] == "conflict" for g in groups),
         conflict_rows=sum(r["decision"] == "conflict" for r in rows),
         rounding_conflicts=masked,
@@ -408,6 +479,14 @@ def metrics(p, layout, data, art, inspection):
                 field=k[0],
                 metric=k[1],
                 unit=k[2],
+                role=k[3],
+                source_rows=v["source_rows"],
+                source_decoded=v["source_decoded"],
+                source_converted=v["source_converted"],
+                source_invalid_qc=v["source_invalid_qc"],
+                source_out_of_range=v["source_out_of_range"],
+                source_review=v["source_review"],
+                source_blank=v["source_blank"],
                 retained=v["retained"],
                 blank=v["blank"],
                 zero=v["zero"],
@@ -430,10 +509,10 @@ def write_report(case, p, layout, data, art, dest, paths, inspection, spec):
         limitations.append(
             f"{len(review)} 行待核，其中同键冲突 {counts['conflict_groups']} 组。逐行理由见 {paths['review']}。"
         )
-        for r in review[:12]:
-            limitations.append(f"{r['source']} 第 {r['source_row']} 行，{r['reason']}。")
-        if len(review) > 12:
-            limitations.append(f"另有 {len(review) - 12} 行，详见完整复核表。")
+        for r in review[:60]:
+            limitations.append(f"主表第 {r['output_row']} 行，来源 {r['source']} 第 {r['source_row']} 行，{r['reason']}。")
+        if len(review) > 60:
+            limitations.append(f"另有 {len(review) - 60} 行，详见完整复核表。")
     limitations.extend(inspection["manual"])
     for name, fmt in inspection["formats"].items():
         if not fmt["byte_roundtrip"]:
@@ -450,6 +529,7 @@ def write_report(case, p, layout, data, art, dest, paths, inspection, spec):
         "",
         f"输入 {counts['input_rows']} 行，合并 {counts['merged']} 行，输出 {n} 行，复核 {counts['review_rows']} 行。",
         f"重复 {len(groups)} 组，冲突 {counts['conflict_groups']} 组，冲突行 {counts['conflict_rows']} 行。近似候选 {len(near)} 对。",
+        f"重复组按完整键出现多次计，含等价 {counts['exact_duplicate_groups']} 组和上述冲突组。实际归并 {counts['merged_groups']} 组，少 {counts['merged']} 行。",
         "",
         "## 处理依据和去向",
         "",
@@ -473,10 +553,14 @@ def write_report(case, p, layout, data, art, dest, paths, inspection, spec):
         text.append("- 未指定主键，不据此判重。")
     if p.get("compare"):
         text.append("- 归并比较字段为 " + ", ".join(p["compare"]) + "，其他字段保留首条并在来源表存档。")
+    if p.get("blank_by_reason"):
+        text.append("- 已登记且无需复核的空值按空因比较，未决空值保留原因和原串。")
+    elif p.get("blank_equal"):
+        text.append("- 按工单授权，比较时不同空因可等同。各自原串和空因仍见逐格记录。")
     if any(m["input_events"].get("rounded") for m in counts["fields"].values()):
         mode = "工单指定按舍入后的数值判重" if p.get("compare_rounded") else "按舍入前的精确值判重"
         text.append(
-            "- " + mode + "。逐格表 unrounded 列仅在舍入改变数值时列出原精确值，分数按分子/分母表示。"
+            "- " + mode + "。逐格表 unrounded 列仅在舍入改变数值时列出原精确值，分数按分子/分母表示。跨列与近似筛查默认用舍入前的规范量，只有逐条指定 use_display 才改用显示值。"
         )
     text += ["- " + x for x in p.get("rule_notes", [])]
     text += ["- " + x for x in p.get("notes", [])]
@@ -488,7 +572,7 @@ def write_report(case, p, layout, data, art, dest, paths, inspection, spec):
         "",
         "## 逐字段检查",
         "",
-        "输入端统计合并前的空串与规范变更数，拆分字段与原格逐列比较。空白率以保留行数为分母，结构性空缺仍占原表位置。真实零计入数值，文本代码的零值数记 0。字段待核可重合，含冲突差异字段。空因按保留行计，各来源另见逐格表。",
+        f"输入端统计合并前的空串与规范变更数，拆分字段与原格逐列比较。各列空白率以保留的 {n} 行为分母，结构性空缺仍占原表位置。真实零计入数值，文本代码的零值数记 0。字段待核可重合，含冲突差异字段。空因按保留行计，各来源另见逐格表。",
         "",
         "|字段|源空串|规范变更|空白|空白率|真实零|字段待核|空因|",
         "|---|---:|---:|---:|---:|---:|---:|---|",
@@ -500,6 +584,9 @@ def write_report(case, p, layout, data, art, dest, paths, inspection, spec):
             f"|{printable(k)}|{m['input_blank']}|{m['changed_before_merge']}|{m['blank']}|{pct}|{m['exact_zero']}|{m['review']}|{printable(kinds)}|"
         )
     for k, m in counts["fields"].items():
+        if m["applicable"] != n:
+            rate = f"{m['applicable_blank_rate']:.2%}" if m["applicable"] else "无分母"
+            text += ["", f"- {printable(k)} 全表空白 {m['blank']}/{n}。排除 {n-m['applicable']} 个结构性不适用位置后，适用 {m['applicable']} 行，空白 {m['applicable_blank']} 行（{rate}）。"]
         if m["rounded_to_zero"]:
             text += [
                 "",
@@ -516,6 +603,22 @@ def write_report(case, p, layout, data, art, dest, paths, inspection, spec):
     if details:
         text += ["", "### 归并影响的空白项", "", *details]
     text += ["", "## 数值、单位与质量控制", ""]
+    if counts["metrics"]:
+        text += [
+            "按字段、指标、量值角色和目标单位分列。前七项按合并前的来源格计。解码只计非恒等的存储恢复，换算只计量值成功写出且物理转换非恒等。作废只计质控码触发。越界含保留与留空，待核含字段冲突，事件可重合。末三项按成品计。全部分组见 " + paths["summary"] + "。",
+            "",
+            "|字段 / 指标 / 角色 / 目标标签|源格|解码|换算|作废|越界|待核|规范空白|保留|成品空白|真实零|",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+        for g in counts["metrics"][:80]:
+            label = " / ".join(printable(g[k] or "—") for k in ("field","metric","role","unit"))
+            cols = ("source_rows","source_decoded","source_converted","source_invalid_qc","source_out_of_range","source_review","source_blank","retained","blank","exact_zero")
+            text.append("|"+label+"|"+"|".join(str(g[k]) for k in cols)+"|")
+        if len(counts["metrics"]) > 80:
+            text.append("仅展示前 80 组，共 " + str(len(counts["metrics"])) + " 组。")
+        if any(g["role"]=="variance" for g in counts["metrics"]):
+            text += ["", "variance 的实际量纲是基础量的平方。表中目标标签遵循工单，方差按基础倍率平方换算。"]
+        text.append("")
     ops = Counter()
     for r in data[0]:
         for k in layout[2]:
@@ -533,6 +636,7 @@ def write_report(case, p, layout, data, art, dest, paths, inspection, spec):
                 ops[
                     k,
                     tr.get("metric", ""),
+                    tr.get("stat_role","value"),
                     tr["source_unit"],
                     tr["target_unit"],
                     tr["pre"],
@@ -542,9 +646,14 @@ def write_report(case, p, layout, data, art, dest, paths, inspection, spec):
     text.append(
         f"换算和单位归一计 {sum(ops.values())} 个可读源数值，按合并前逐分量统计。完整规则见 {paths['rules']}，分指标计数见 {paths['summary']}。"
     )
-    for (field, metric, u, target, a, b, c), num in ops.items():
+    for (field, metric, role, u, target, a, b, c), num in ops.items():
+        def term(t):
+            return "" if Fraction(t)==0 else (" − "+t[1:] if t.startswith("-") else " + "+t)
+        expression = "解码后的原单位读数" + term(a)
+        if Fraction(b) != 1:
+            expression = ("("+expression+")" if term(a) else expression) + " × " + b
         text.append(
-            f"- {(field + ' ' + metric).strip()} 从 {u} 至 {target}，(原值 + {a}) × {b} + {c}，共 {num} 格。"
+            f"- {(field + ' ' + metric).strip()}（{role}）从 {u} 至 {target}，{expression}{term(c)}，共 {num} 格。"
         )
     for k, base in layout[2].items():
         for m, sub in base.get("rules", {"": {}}).items():
@@ -552,14 +661,29 @@ def write_report(case, p, layout, data, art, dest, paths, inspection, spec):
             detail = []
             if r.get("integer"):
                 detail.append("须为整数")
+            if "storage" in r:
+                detail.append("先按原单位识别缺失码，再按 " + json.dumps(r["storage"],ensure_ascii=False) + " 解码存储值，随后统一单位")
+            if "invalid_if" in r:
+                detail.append("质控 " + json.dumps(r["invalid_if"],ensure_ascii=False) + " 时留空待核")
             if r.get("role", "value") != "value":
                 detail.append(r["role"] + " 不平移，负值留空复核")
+            if r.get("role_by"):
+                for selector, roles in r["role_by"].items():
+                    desc = "、".join(f"{selector}={name} 按 {role} 处理" for name, role in roles.items())
+                    detail.append(desc + "，离散量不加偏移，负值留空待核" + ("，方差乘倍率平方" if "variance" in roles.values() else ""))
+            elif r.get("role") == "variance":
+                detail.append("方差按基本量倍率的平方换算")
             for b, label in (("min", "下限"), ("max", "上限")):
                 if b in r:
                     detail.append(
                         label + " " + str(r[b]) + ("，不含端点" if r.get(b + "_open") else "，含端点")
+                        + ("，仅用于 " + json.dumps(r[b+"_when"],ensure_ascii=False) if b+"_when" in r else "")
                     )
-            if "max" in r or "min" in r:
+            if "min_action" in r or "max_action" in r:
+                for b, name in (("min","下限侧"),("max","上限侧")):
+                    if b in r:
+                        detail.append(name+("越界留空复核" if r.get(b+"_action",r.get("range"))=="blank" else "越界保留复核"))
+            elif "max" in r or "min" in r:
                 detail.append("越界留空复核" if r.get("range") == "blank" else "越界保留复核")
             if r.get("missing"):
                 detail.append(
@@ -667,14 +791,25 @@ def write_report(case, p, layout, data, art, dest, paths, inspection, spec):
         if external
         else "input 内是逐字节保留的原件，保留源编码。"
     )
+    locators = []
+    for fmt in inspection["formats"].values():
+        label = fmt.get("delimiter")
+        if label == "JSON":
+            locators.append("JSON 数组按 1 起算的记录号和 0 起算的 source_pointer 定位。")
+        elif label in ("JSONL","NDJSON"):
+            locators.append("JSONL 用物理行号和行内指针定位。")
+        else:
+            locators.append("分隔表行号为含表头的物理起始行。")
+    if any("pointers" in r for r in data[0]):
+        locators.append("raw_json 以有类型的 JSON 标量表示原值。raw 中的空串和 null 需结合 raw_type 区分，原始转义以快照为准。")
     text += [
         "",
         "## 复核和使用限制",
         "",
         *(["- " + s for s in limitations] or ["未发现需另行裁决的问题。"]),
         "",
-        f"逐格记录见 {paths['lineage']}。行号均为含表头的物理起始行。所有未决项见 {paths['review']} 和 {paths['summary']}。空值不替零，不反推原值。汇总行不能作为独立个体，冲突版本不得重复计权。",
-        f"核实 {len(inspection['checked'])} 条字典约束，核对 {len(inspection['probes'])} 个独立预期。未结构化的要求仍需查工单，复跑一致不保证规则选择正确。",
+        f"逐格记录见 {paths['lineage']}。{''.join(dict.fromkeys(locators))}所有未决项见 {paths['review']} 和 {paths['summary']}。空值不替零，不反推原值。汇总行不能作为独立个体，冲突版本不得重复计权。",
+        f"程序对照了 {len(inspection['checked'])} 条结构化约束和 {len(inspection['probes'])} 个预设检查点。文字条款及未自动覆盖的约束须结合工单和 {paths['rules']} 复核，复跑一致不保证规则选择正确。"
         "",
         "## 复现",
         "",

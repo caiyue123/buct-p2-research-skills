@@ -1,0 +1,49 @@
+{
+  "case_id": "demo-series",
+  "sources": [
+    "data.csv"
+  ],
+  "keys": [
+    "id",
+    "metric",
+    "stat"
+  ],
+  "numeric": [
+    "v"
+  ],
+  "dictionary": "dictionary.csv",
+  "output_contract": {
+    "case_id": "string",
+    "cleaned_table": "results/measurements.csv",
+    "quality_report": "path",
+    "lineage": "path",
+    "review": "path",
+    "summary": {
+      "type": "object",
+      "required": [
+        "input_rows",
+        "output_rows",
+        "merged",
+        "review_rows"
+      ],
+      "properties": {
+        "input_rows": "integer",
+        "output_rows": "integer",
+        "merged": "integer",
+        "review_rows": "integer"
+      },
+      "additionalProperties": false
+    },
+    "rules": "path",
+    "log": "path",
+    "code": "path",
+    "uncertainty": "array",
+    "status": {
+      "enum": [
+        "complete",
+        "partial"
+      ]
+    },
+    "sources": "array"
+  }
+}

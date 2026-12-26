@@ -1,37 +1,33 @@
 ---
 name: aggregate-clean
-description: "科研数据清洗与处理。按论文汇总表的转录件、数据字典、逐指标单位与质控规则及清洗工单，实际交付清洗表、逐格来源、变更依据、复核清单和可复跑报告。适用于多来源、长表或宽表的存储与编码纠错。"
+description: "科研数据清洗与处理。按论文汇总表、清洗工单、字段字典和逐指标单位/QC 规则，修复存储及编码问题，交付可复跑的清洗表、问题明细、修改依据与质量报告。Use for cleaning transcribed scientific tables and auditing their provenance."
 ---
 
-# 论文汇总表清洗
+# 从原始转录到可核对的成品
 
-**先读原件，再决定怎么交。** 打开实际的 case.json、task.md、工单、字典、逐指标单位与 QC 规则和所附表格、论文。核对输入顺序、表注、编码、每行粒度、完整键、重复策略和 output_contract 的原字段、类型、路径与状态。原件只读。汇总行不得当作个体样本，不推断总体，不插补缺失或无效值。无明示依据不猜脚注、单位或精度，不假定存在标准答案。
+打开实际的 `/input/case.json`、task.md、工单、字典、单位/QC 表、数据和附带的原文表注。先定每行含义、完整键、应交文件、`output_contract` 的原字段类型及枚举。只读原件。已发表汇总行不能当原始样本，不推断总体，不插补任何缺失或无效量，不假定有答案文件。操作必须有材料依据。
 
-## 从材料到交付
+## 一次执行
 
-在工作目录运行，按现场替换路径。Python 3.10+ 标准库，无需联网和安装依赖。
+Python 3.10+ 标准库。先查原串、罕见符号的位置及单位组合。按实际路径替换下例。只在工作区建计划，保留原件。
 
 ```sh
 cd /app/work
 S=/skills/weekly-skill/scripts/clean.py
-python -B "$S" scan /input --brief --draft draft.json
+python -X utf8 -B "$S" scan /input --brief --draft plan.json
+# 按实际字典填写计划。草稿只抄明示的列，空 basis 会拒绝执行
+python -X utf8 -B "$S" run plan.json /input /app/output --verify
 ```
 
-1. 对齐 CSV/TSV 后参照[规则速查](rules.md)和[短例](example/plan.json)写 plan.json。扫描仅列出样值和警告，草稿只预填已声明字段等，须补充 basis 和规则。核对实际字节、BOM 和分隔符，记录与工单不符之处。固定口径写入 rule_notes，当批说明用 notes，未决用 limitations。避免硬写行数与结论。
-2. 数值按指标逐一绑定单位、原单位缺失码、上下界和动作。先在源单位判码，再换算、筛查，最后按**整组**去重。保留真零、合法负值和单侧可读分量。登记缺项、限值和意外空白分开。编号用 digits、pad、tail_digits 或 suffix，日期可列多种格式。复合统计格可用 [split](rules.md) 拆成读数、误差、表注。优先用规则表达一般写法，不为每个观测值建一张映射表。
-3. 若有独立单位或质控表，用 `rule_tables` 对齐其字段，核对每个指标的倍率、阈值与动作。另从原件手算少量代表单元和反例放入 probes，检查值、单位、是否复核及理由。优先覆盖同数不同单位、临界点、损坏与重复键。不要从成品反填预期。仍须核查未结构化的文字规则。
-4. 下面一条命令从快照写出成品并重新计算核验，目标须为空。直接检查最终文件。
+- 对齐的 CSV/TSV、JSON 记录和 JSONL 可直接运行。长表参考[带存储编码和逐指标阈值的短例](example/series/plan.json)，宽表按列填 `values`。文本字段放 `fields`。指定完整业务键 `key`，流水号通常只定位。在 `compare` 中列出工单要求比较的字段，排除无关来源标记。有授权才设 `"merge":true`，整组等价留首条，冲突全留。同义缺项和相同结构性空白可按原因比较时加 `"blank_by_reason":true`。
+- 先在原单位判缺失码，分清真零、未检测、限值与损坏。只有部分指标涉及的 `codes` 写在对应指标的 `rules` 内。`storage` 先解码，`units` 再换算。逐指标用 `by`，附表可用 `rule_tables` 绑定。用 `role_by` 区分 SD、SE 与方差，`max_when` 可限定上限只查均值。只在授权时用 `invalid_if` 作废。阈值、关系和判重默认按精确量，最后舍入。详见[规则速查](rules.md)。
+- 从字典和原表手算少量正反例写入 `probes`。同时验值、单位、待核动作和冲突。核对一项实际换算及其反向，不能从输出反填预期。
+- 内嵌数组、异构表、特殊格式或不同裁决规则先看[适配说明](adapt.md)。工单优先。无需为了套工具改材料或删字段。若需自行编程，先落盘可确认的主结果、原串到去向和运行脚本，按原合同逐项补齐。不要只留在 work。
 
-```sh
-python -B "$S" run plan.json /input /app/output --verify
-```
+默认复核表含键、原串、规范行、精确值、所有来源和多重原因。报告分列同键组、等价组、冲突组、字段与逐指标口径。需要补充表注或批次结论可用 `rule_notes`、`notes`，无需改安装脚本。遇到无法绑定的合同，先用 `--stage` 保住表格和证据，按[适配说明](adapt.md)另交真实成品。
 
-打开 result.json 及其引用的主表、报告、复核表与逐格记录。检查 case_id、每个必填项、表头与行数、原始键及冲突、真实零和各类空白的分母。逐条解决 manual_contract，特别是自定义格式。复跑一致只能验证程序重现了选择。证据与规则冲突时保留原值和影响范围，按工单如实标明未决。需要修改时用新空目录重建，核对后只替换本次生成的成品，再从最终位置复核。
+## 验收
 
-## 特殊输入或合同
+在最终位置重读 result.json、主表、复核清单、逐格表和质量报告。逐项核对 case_id、必填字段、数字/数组/对象、真实路径、行收支、字段分母及每项待核理由。复跑一致不保证选对规则。对照字典解决 manual_contract，分别说明材料缺失、无法裁决、运行失败和影响，按合同标状态。修订用新空目录，保留前份证据。不要覆盖原件。
 
-嵌套结果、内嵌数组、自定义文件名和状态先看[适配说明](adapt.md)。若交付须统一编码且工单允许外置原件，可用 `"snapshot":"external"`。遇 JSON 数据表、XLSX、论文多级表头、非同构连接或规则无法表达的合同，编写专用脚本。可复用数值函数或用 run 的 `--stage` 产出工作稿。**原合同优先**，不可为套用模板删字段、改状态或把中间件当成最终交付。材料缺失、证据不足、程序失败应分别说明，保留可核实部分和待办。
-
-## 本地演示
-
-在 Skill 根目录执行 `python -B scripts/clean.py run example/plan.json example/input demo-out`，再执行 `python -B scripts/clean.py verify demo-out --against example/input`。自制[工单](example/input/task.md)示意结果为 10 行合成转录输出 9 行，复核 3 行，40 个原格均有去向。换算后恰为 −999 mV 的合法值保留，原单位 mV 下的数值码留空。此例不属于正式案例。
+本机从技能根目录执行 `python -B scripts/clean.py run example/plan.json example/input demo --verify`。合成[最小示例](example/plan.json)输入 10 行，输出 9 行、待核 3 行，40 格有来源。原始 −0.999 V 转成 −999 mV 仍是真值。

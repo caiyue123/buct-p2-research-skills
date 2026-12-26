@@ -4,7 +4,7 @@
 
 | 任务与入口 | 可核查的输出 | 说明 |
 |---|---|---|
-| [科研数据清洗](aggregate-clean/SKILL.md) | 从原始量纲回查缺失码、舍入前差异、冲突行与每格去向 | [示例工单](aggregate-clean/example/input/task.md) · [规则](aggregate-clean/rules.md) |
+| [科研数据清洗](aggregate-clean/SKILL.md) | 按原单位识别缺失码，分别还原存储倍率和物理单位，核对舍入前冲突与逐格去向 | [合成示例](aggregate-clean/example/series/plan.json) · [规则](aggregate-clean/rules.md) · [方法与验证](aggregate-clean/SUBMISSION.md) |
 | [统计分析与结果解读](unitwise-stats/SKILL.md) | 从独立对象和原始读数重算差值、区间、分组相关与多重比较 | [计算示例](unitwise-stats/methods.md) · [适用范围与对照](unitwise-stats/SUBMISSION.md) |
 | [科研数据可视化](evidence-plots/SKILL.md) | 从图中读数追溯原始记录，核对换表后的统计与印刷尺寸 | [绘图配置与示例](evidence-plots/guide.md) |
 | [多步骤数据分析](analysis-replay/SKILL.md) | 逐条核对来源、样本与图点，判断争议读数会否改变组差方向 | [最小示例](analysis-replay/guide.md) · [按任务配置](analysis-replay/recipes.md) |
@@ -27,6 +27,14 @@ python -B aggregate-clean/scripts/clean.py run aggregate-clean/example/plan.json
 ```
 
 请使用新的输出目录。打开 `clean-demo/cleaned.csv`，前三条的读数依次为 −999、空白和 0。10 行转录合并成 9 行，`review.csv` 列出两条冲突和一条编号损坏的记录。`lineage.csv` 可追溯全部 40 个原始格。`quality.md` 说明哪些值仍需核实。处理新表时先读[入口说明](aggregate-clean/SKILL.md)，按工单调整[规则计划](aggregate-clean/example/plan.json)，不要用本例的缺测码套用其他来源。
+
+#### 当两条记录都显示为 20.00
+
+[第二个合成练习](aggregate-clean/example/series/input/task.md)把温度均值、标准差和长度放在同一张转录表里。运行后打开 `clean-series/quality.md`，在“显示相同但舍入前有分歧”一节找到长度 20.004 与 20。两条都应保留。再查 `clean-series/lineage.csv`，检查华氏温度的标准差为什么不减 32。
+
+```sh
+python -B aggregate-clean/scripts/clean.py run aggregate-clean/example/series/plan.json aggregate-clean/example/series/input clean-series --verify
+```
 
 ### 从原始读数复算一个均值差
 

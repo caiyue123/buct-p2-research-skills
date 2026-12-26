@@ -5,10 +5,14 @@ import csv
 import hashlib
 import json
 import re
+from decimal import Decimal
 from collections import Counter
 from pathlib import PureWindowsPath
 
 from cells import FORM, OPS, affine, frac, need, only, validate_rule
+import records as json_records
+
+JSON_TABLE = (".json", ".jsonl", ".ndjson")
 
 
 def unique(items):
@@ -17,7 +21,7 @@ def unique(items):
     return d
 
 
-def read_json(p, *, numeric_text=False):
+def read_json(p, *, numeric_text=False, precise=False):
     def fail(x):
         raise ValueError("nonfinite JSON number: " + x)
 
@@ -25,12 +29,26 @@ def read_json(p, *, numeric_text=False):
         p.read_text("utf-8-sig"),
         object_pairs_hook=unique,
         parse_constant=fail,
-        parse_float=str if numeric_text else float,
+        parse_float=str if numeric_text else Decimal if precise else float,
     )
 
 
 def write_json(p, value):
     p.parent.mkdir(parents=True, exist_ok=True)
+    if p.name == "result.json":
+        def emit(v,level=0):
+            if isinstance(v, Decimal):
+                need(v.is_finite(), "non-finite JSON decimal")
+                return str(v)
+            if not isinstance(v,(dict,list)):
+                return json.dumps(v,ensure_ascii=False,allow_nan=False)
+            left, right = ("{","}") if isinstance(v,dict) else ("[","]")
+            if not v: return left+right
+            parts = [json.dumps(k,ensure_ascii=False)+": "+emit(x,level+1) for k,x in v.items()] if isinstance(v,dict) else [emit(x,level+1) for x in v]
+            pad = "\n" + "  "*level
+            return left + pad + "  " + (","+pad+"  ").join(parts) + pad + right
+        p.write_bytes((emit(value)+"\n").encode("utf8"))
+        return
     p.write_bytes(
         (json.dumps(value, ensure_ascii=False, allow_nan=False, indent=2) + "\n").encode("utf8")
     )
@@ -107,6 +125,8 @@ def source_format(path, spec):
         same = raw.decode(codec).encode(codec) == raw
     except UnicodeError:
         same = False
+    if path.suffix.lower() in JSON_TABLE:
+        delimiter=path.suffix.lower()[1:].upper()
     return dict(encoding=enc, bom=bom, delimiter=delimiter, byte_roundtrip=same)
 
 
@@ -114,6 +134,10 @@ def table_stream(path, spec=None):
     """Yield header first, then (physical start line, record)."""
     spec = spec or {}
     enc, delim = dialect(path, spec)
+    if path.suffix.lower() in JSON_TABLE:
+        yield from json_records.stream(path, spec, enc)
+        return
+    need("records" not in spec and "header" not in spec,"records and header apply to JSON sources only")
     with path.open(encoding=enc, newline="") as f:
         reader = csv.reader(f, delimiter=delim, strict=True)
         head = next(reader, [])
@@ -157,7 +181,7 @@ def declared(case):
     if not isinstance(expected, list):
         return []
     names = [x.get("path", x.get("file")) if isinstance(x, dict) else x for x in expected]
-    if all(isinstance(x, str) and x.lower().endswith((".csv", ".tsv", ".txt")) for x in names):
+    if all(isinstance(x, str) and x.lower().endswith((".csv", ".tsv", ".txt")+JSON_TABLE) for x in names):
         return names
     return []
 
@@ -174,7 +198,9 @@ def source_specs(case, overrides):
         need(isinstance(s, dict) and isinstance(s.get("path"), str), "specify each source path")
         d = declared_specs.get(s["path"], {})
         opts = {}
-        for name in ("encoding", "delimiter"):
+        for name in ("encoding", "delimiter", "records", "header"):
+            if name in ("records","header") and (not isinstance(d.get(name),str if name=="records" else list) or not s["path"].lower().endswith(JSON_TABLE)):
+                continue
             setting = d.get(name, case.get(name))
             if setting is not None:
                 opts[name] = setting
@@ -182,18 +208,46 @@ def source_specs(case, overrides):
     return sources
 
 
+def unusual(rows, field):
+    """Point a reader at rare encodings; do not infer a missing code or repair."""
+    forms = {}
+    for line, row in rows:
+        raw = row[field]
+        shape = []
+        if not raw.strip(): shape.append("space" if raw else "empty")
+        elif raw.strip() != raw: shape.append("edge_space")
+        if any(ord(c) > 127 for c in raw): shape.append("non_ascii")
+        if any(c in raw for c in "<>≤≥"): shape.append("limit")
+        if "," in raw: shape.append("comma")
+        if re.search(r"^(?:[+−-]?0[0-9]|[+−-]?9{2,}(?:\.0*)?$)",raw.strip()): shape.append("code?")
+        if re.search(r"[±×]|[0-9][eE]|[0-9]\s*[A-DF-Za-df-z?*]",raw): shape.append("mixed")
+        if re.search(r"^[-–—.?/]+$|^(?:ND|NA|N/A|NULL|BDL|N\.D\.|NAN)$",raw.strip(),re.I): shape.append("marker?")
+        if not shape:continue
+        group = "+".join(shape)
+        e = forms.setdefault(group, [0, line, raw[:52]])
+        e[0] += 1
+    return dict(sorted(forms.items(),key=lambda z:(z[1][0], z[1][1])))
+
+
 def preview(root):
     case = read_json(root / "case.json")
     names = declared(case)
     specs = {x["path"]: x for x in source_specs(case, names)}
     refs = context(root, case, {})
-    info = dict(case=case, tables={}, other_files=[], warnings=[])
+    info = dict(case=case, tables={}, other_files=[], warnings=[],json_arrays={})
     for p in sorted(root.rglob("*")):
         if not p.is_file():
             continue
         name = p.relative_to(root).as_posix()
+        if p.suffix.lower()==".json" and not p.is_symlink() and p.stat().st_size < 32_000_000:
+            try:
+                found = list(json_records.tables(case if name=="case.json" else read_json(inside(root,name),numeric_text=True)))
+                if found:
+                    info["json_arrays"][name] = found[:12]
+            except (OSError,ValueError,UnicodeError) as ex:
+                info["warnings"].append(name+": "+str(ex)[:160])
         if (names and name not in names and name not in refs) or (
-            p.suffix.lower() not in (".csv", ".tsv") and name not in names
+            p.suffix.lower() not in (".csv", ".tsv",".jsonl",".ndjson") and name not in names
         ):
             info["other_files"].append(name)
             continue
@@ -235,6 +289,7 @@ def preview(root):
                     unique=len(counts),
                     empty=counts[""],
                     sample=[[v[:60], n] for v, n in counts.most_common(4)],
+                    forms=unusual(rows, field),
                 )
             info["tables"][name] = dict(
                 records=len(rows), header=h, decoder=enc, bom=bom, delimiter=sep, columns=cols
@@ -294,7 +349,7 @@ def draft_plan(root, info, dest):
 def compact(info):
     """Short record for tool calls. Keep all warnings but avoid repeating full schemas."""
     case = info["case"]
-    shown = {k: case[k] for k in ("case_id", "keys", "numeric") if k in case}
+    shown = {k: case[k] for k in ("case_id", "keys", "primary_key", "numeric", "output_contract") if k in case}
     shown.update({k: v for k, v in info.items() if k not in ("case", "tables")})
     tables = {}
     for name, meta in info["tables"].items():
@@ -305,9 +360,11 @@ def compact(info):
         what["columns"] = {
             k: [m["unique"], m["empty"], [x[0] for x in m["sample"]]] for k, m in meta["columns"].items()
         }
+        what["inspect"] = {k:dict(list(m["forms"].items())[:6]) for k,m in meta["columns"].items() if m.get("forms")}
         tables[name] = what
     shown["tables"] = tables
     shown["columns_key"] = ["distinct", "empty string", "frequent original values"]
+    shown["inspect_key"] = ["occurrences of form (hints, not decisions)", "first physical line", "example"]
     return shown
 
 
@@ -318,6 +375,14 @@ def context(root, case, plan):
         "dictionary.csv",
         "dictionary.tsv",
         "dictionary.json",
+        "data_dictionary.json",
+        "data_dictionary.csv",
+        "data_dictionary.md",
+        "metric_rules.csv",
+        "metric_rules.json",
+        "metric_rules.tsv",
+        "cleaning_workorder.md",
+        "work_order.md",
         "workorder.md",
         "qc_rules.json",
         "qc_rules.tsv",
@@ -328,7 +393,7 @@ def context(root, case, plan):
     ):
         if (root / name).is_file():
             names.add(name)
-    for k in ("dictionary", "data_dictionary", "workorder", "work_order", "unit_rules", "qc_rules"):
+    for k in ("dictionary", "data_dictionary", "workorder", "work_order", "unit_rules", "qc_rules", "metric_rules", "cleaning_workorder"):
         name = case.get(k)
         if (
             isinstance(name, str)
@@ -338,7 +403,7 @@ def context(root, case, plan):
         ):
             names.add(name)
     for spec in plan.get("rule_tables", []):
-        only(spec, ["path", "rename", "field", "encoding", "delimiter"], "rule_tables")
+        only(spec, ["path", "rename", "field", "encoding", "delimiter", "bind"], "rule_tables")
         need(isinstance(spec.get("path"), str), "rule_tables requires path")
         names.add(spec["path"])
     need(isinstance(plan.get("context", []), list), "context must list referenced paths")
@@ -384,8 +449,8 @@ def expand(cols, rename, split):
 def setup(root, case, p):
     only(
         p,
-        "basis sources key merge blank_equal compare fields values format checks probes paths result context "
-        "notes rule_notes limitations status near evidence lock split compare_rounded rule_tables snapshot".split(),
+        "basis sources key merge blank_equal blank_by_reason compare fields values format checks probes paths result context "
+        "notes rule_notes limitations status near evidence lock split compare_rounded rule_tables snapshot exact_result".split(),
         "plan",
     )
     need(
@@ -397,7 +462,7 @@ def setup(root, case, p):
     need(isinstance(src, list) and src, "specify sources in given order")
     src = source_specs(case, src)
     for item in src:
-        only(item, ["path", "encoding", "delimiter", "rename"], "source")
+        only(item, ["path", "encoding", "delimiter", "rename", "records", "header"], "source")
         need("path" in item, "missing source path")
     names = [t["path"] for t in src]
     need(len(set(names)) == len(names), "repeated source path")
@@ -423,7 +488,8 @@ def setup(root, case, p):
     key = p.get("key", keys)
     need(isinstance(key, list) and len(key) == len(set(key)) and set(key) <= set(header), "invalid key")
     need(not keys or keys == key, "key differs from case.json: " + str(keys))
-    for name in ["merge", "blank_equal", "compare_rounded"]:
+    need(not (p.get("blank_equal") and p.get("blank_by_reason")), "choose one blank comparison rule")
+    for name in ["merge", "blank_equal", "blank_by_reason", "compare_rounded", "exact_result"]:
         need(name not in p or type(p[name]) is bool, name + " must be boolean")
     need(not p.get("merge") or key, "merging requires explicit key")
     need(
@@ -459,12 +525,17 @@ def setup(root, case, p):
         validate_rule({**p.get("format", {}), **r}, k)
         for over in r.get("rules", {}).values() or [{}]:
             a = {**r, **over}
-            for f in [a.get("by"), a.get("unit"), *a.get("inactive", {})]:
+            store=a.get("storage",{})
+            selector=store.get("by") if isinstance(store,dict) else None
+            predicates = {f for cond in ("invalid_if","min_when","max_when") for f in a.get(cond,{})}
+            for f in [a.get("by"), a.get("unit"), *a.get("inactive", {}), *a.get("role_by", {}),selector,*predicates]:
                 need(
                     f is None or f in set(header) - set(values),
                     f"{k}: selector or unit must be a text column: {f}",
                 )
             need(a.get("unit") not in key, "unit label in key requires explicit key adaptation")
+            need(a.get("unit") not in a.get("role_by", {}), "statistic cannot be the unit field")
+            need(not a.get("unit") or a["unit"]!=selector,"use a separate storage marker; never apply the same unit scale twice")
             u = meta.get(a.get("unit"), {})
             for code, mapped in u.get("map", {}).items():
                 if code in a.get("units", {}) or code == a.get("target"):
@@ -474,7 +545,8 @@ def setup(root, case, p):
                 f"{k}: metric and unit must be distinct",
             )
     for c in p.get("checks", []):
-        only(c, ("left", "right", "op", "scale", "offset", "basis", "when"), "checks")
+        only(c, ("left", "right", "op", "scale", "offset", "basis", "when", "use_display"), "checks")
+        need(type(c.get("use_display", False)) is bool, "checks.use_display must be boolean")
         need(
             c.get("left") in values
             and c.get("right") in values
@@ -494,6 +566,8 @@ def setup(root, case, p):
 
 
 def row_digest(d):
+    if hasattr(d, "kinds"):
+        d = [d,d.kinds]
     return hashlib.sha256(json.dumps(d, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
@@ -516,6 +590,8 @@ def remember_groups(p, rows, kept):
         for i in indexes:
             r = rows[i]
             raw = {r["names"][k]: v for k, v in r["raw"].items()}
+            if r.get("raw_types"):
+                raw = [raw, r["raw_types"]]
             group.append([r["source"], row_digest(raw)])
         checked.append(group)
     p["lock"]["checked_groups"] = checked
@@ -626,6 +702,70 @@ def rule_rows(path, spec):
                     yield f"[{i}]", item
     elif path.suffix.lower() in (".csv", ".tsv"):
         yield from read_table(path, spec)[1]
+
+
+def bind_rules(root, p):
+    """Opt-in compile structured metric rows. No guessing thresholds from numeric observations.
+    Conflict with any hand-written value or prior declaration is fatal, even at first run.
+    """
+    for spec in p.get("rule_tables", []):
+        need(type(spec.get("bind",False)) is bool, "bind must be boolean")
+        if not spec.get("bind"):
+            continue
+        name = spec["path"]
+        rename = spec.get("rename", {})
+        count = 0
+        for line, record in rule_rows(inside(root, name), spec):
+            where = f"{name}:{line}"
+            need(set(rename) <= set(record), where+" unknown source columns")
+            row = {rename.get(k,k):v for k,v in record.items()}
+            need(len(row)==len(record), where+" nonunique mapping")
+            d = {k:str(v).strip() for k,v in row.items() if isinstance(v, (str,int)) and str(v).strip()}
+            key = d.get("field", spec.get("field"))
+            need(key in p.get("values",{}), where+" requires a known value field")
+            base = p["values"][key]
+            label = d.get("metric")
+            need(bool(label)==bool(base.get("by")), where+" specify by and map the rule column to metric, or omit both")
+            rule = base.setdefault("rules",{}).setdefault(label,{}) if label else base
+            if label and "basis" not in rule:
+                rule["basis"] = base.get("basis",p.get("basis","")) + " / " + where
+            def put(dst,field,val,number=False):
+                if field in dst:
+                    old = dst[field]
+                    equal = frac(old)==frac(val) if number else old==val
+                    need(equal,where+" conflicting "+field+" for "+str(label or key))
+                else:
+                    dst[field] = val
+            for k in ("min","max","places","rounding","role","range","target_unit","canonical_unit","integer","min_open","max_open"):
+                if k not in d:
+                    continue
+                val=d[k]
+                if k in ("integer","min_open","max_open"):
+                    need(val.lower() in ("true","false"),where+" expected true/false for "+k)
+                    val=val.lower()=="true"
+                if k=="places":
+                    need(val.isascii() and val.isdigit(), where+" non-integer decimal places")
+                    val=int(val)
+                put(rule,"target" if k in ("target_unit","canonical_unit") else k,val,k in ("min","max"))
+            if "scale" in d:
+                need("source_unit" in d,where+" missing source_unit")
+                source=d["source_unit"]
+                if "units" not in rule:
+                    rule["units"]=dict(base.get("units",{}))
+                trans={k:d[k] for k in ("scale","pre","offset") if k in d}
+                if source in rule["units"]:
+                    a,b,c=affine(trans)
+                    x,y,z=affine(rule["units"][source])
+                    need(b==y and a*b+c==x*y+z, where+" conflicting conversion for "+source)
+                else:
+                    rule["units"][source]=trans
+            if "missing_code" in d:
+                need("source_unit" in d and "missing_reason" in d,where+" bind numeric codes with source_unit and missing_reason")
+                if "codes" not in rule:
+                    rule["codes"]={k:dict(v) for k,v in base.get("codes",{}).items()}
+                put(rule["codes"].setdefault(d["source_unit"],{}),d["missing_code"],d["missing_reason"])
+            count+=1
+        need(count>0,name+" contains no recognizable rule rows")
 
 
 def sidecars(root, case, p, checked, manual):

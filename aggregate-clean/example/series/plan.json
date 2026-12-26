@@ -1,0 +1,19 @@
+{
+  "basis":"task.md 第 2 段，列定义见 dictionary.csv。均值用 bounds.csv，SD 只换倍率。",
+  "compare":["v","u","qc"],"merge":true,
+  "fields":{"id":{"fold":"digits","digits":3},"stat":{"allowed":["mean","sd"]},"qc":{"allowed":["ok","bad"]}},
+  "values":{"v":{
+    "unit":"u","by":"metric","fold":"digits","minus":true,
+    "storage":{"by":"store","rules":{"x10":"1/10","direct":1}},
+    "missing":{"ND":"未检测"},"invalid_if":{"qc":"bad"},
+    "role_by":{"stat":{"sd":"sd"}},"max_when":{"stat":"mean"},
+    "places":2,"rounding":"half_up",
+    "rules":{"T":{"units":{"°F":{"pre":-32,"scale":"5/9"}}},"L":{"units":{"cm":10}}}
+  }},
+  "rule_tables":[{"path":"bounds.csv","field":"v","bind":true}],
+  "probes":[
+    {"row":2,"field":"v","value":"20.00","unit":"°C","review":false,"basis":"680 除 10 得到 68 °F，再减 32 乘 5/9"},
+    {"row":4,"field":"v","value":"10.00","unit":"°C","review":false,"basis":"SD 换单位只乘倍率"},
+    {"row":5,"field":"v","value":"20.00","review":true,"decision":"conflict","reason":"out_of_range","basis":"精确量 20.004 高于 20，即便两位小数显示相同"}
+  ]
+}

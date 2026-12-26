@@ -2,9 +2,10 @@
 
 import math
 import re
+from decimal import Decimal
 from pathlib import Path
 
-from cells import need, only
+from cells import need, only, decimal
 from files import inside, read_json
 
 PATHS = dict(
@@ -22,6 +23,10 @@ ALIAS = dict(
     cleaned_table="table",
     cleaned_data="table",
     cleaned_csv="table",
+    cleaned_records="table",
+    cleaned_rows="table",
+    cleaned_file="table",
+    cleaned_dataset="table",
     clean_table="table",
     quality_report="report",
     data_quality_report="report",
@@ -32,7 +37,14 @@ ALIAS = dict(
     review_table="review",
     cell_lineage="lineage",
     cell_mapping="lineage",
+    cell_audit="lineage",
+    provenance_map="lineage",
+    duplicate_groups_file="groups",
+    field_quality="field_quality",
     audit_trail="lineage",
+    change_log="lineage",
+    change_records="lineage",
+    changes="lineage",
     provenance_table="lineage",
     script="code",
     run_log="log",
@@ -51,7 +63,7 @@ KINDS = dict(
     array=(list,),
     boolean=(bool,),
     integer=(int,),
-    number=(float, int),
+    number=(float, int, Decimal),
     null=(type(None),),
     path=(str,),
     file=(str,),
@@ -191,19 +203,70 @@ def resolve_value(value, ctx):
     return value
 
 
+def same(a,b):
+    if type(a) in (float,Decimal,int) and type(b) in (float,Decimal,int):
+        return Decimal(str(a))==Decimal(str(b))
+    if type(a)!=type(b):
+        return False
+    if isinstance(a, dict):
+        return set(a)==set(b) and all(same(a[k],b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a)==len(b) and all(same(x,y) for x,y in zip(a,b))
+    return a==b
+
+
+def cast(v, d, name):
+    kind = d.get("type")
+    allowed = kind if isinstance(kind,list) else [kind]
+    if isinstance(v,dict):
+        props=d.get("properties",{})
+        if d.get("additionalProperties") is False:
+            v={k:x for k,x in v.items() if k in props}
+        return {k:cast(x,descriptor(props.get(k,{})),name+"."+k) for k,x in v.items()}
+    if isinstance(v,list):
+        return [cast(x,descriptor(d.get("items",{})),name) for x in v]
+    if type(v) is not str or not kind:
+        return v
+    if v=="" and "null" in allowed and "string" not in allowed:
+        return None
+    if "string" in allowed:
+        return v
+    if "number" in allowed:
+        return decimal(v)
+    if "integer" in allowed:
+        z=decimal(v)
+        need(z==int(z), "non-integer "+name)
+        return int(z)
+    return v
+
+
 def expected(k, d, ctx):
     role = standard(k)
     kind = d.get("type")
-    if (
-        role == "sources"
-        and kind == "array"
-        and descriptor(d.get("items", {})).get("type", "string") == "string"
-    ):
-        return ctx["source_files"]
+    if role == "sources":
+        item = descriptor(d.get("items", {}))
+        if kind == "object":
+            return cast(ctx["source_counts"],d,k)
+        if kind == "array" and item.get("type") == "object":
+            return cast(ctx["source_manifest"],d,k)
+        if kind in (None, "array"):
+            return ctx["source_files"]
+    if role == "uncertainty" and kind == "string":
+        return "\n".join(ctx["uncertainty"])
     if role == "summary" and (kind == "object" or "properties" in d):
+        if d.get("properties"):
+            obj = dict(ctx["stats"])
+            for name in d["properties"]:
+                mapped=standard(name)
+                if name not in obj and mapped in ctx["stats"]:
+                    obj[name]=ctx["stats"][mapped]
+            return cast(obj,d,k)
         return ctx["stats"]
+    if role=="field_quality" and kind in ("object","array"):
+        cols=ctx["stats"]["fields"]
+        return cast(cols if kind=="object" else [{"field":c,**x} for c,x in cols.items()],d,k)
     if role in ("review", "lineage", "table", "groups") and kind == "array":
-        return ctx[role + "_records"]
+        return cast(ctx[role + "_records"],d,k)
     if role in ctx:
         return ctx[role]
     if role in ctx["stats"] and type(ctx["stats"][role]) in (int, float):
@@ -211,30 +274,40 @@ def expected(k, d, ctx):
     return None
 
 
-def bind(spec, ctx, manual):
+def bind(spec, ctx, manual, exact=False):
     def build(tree, explicit):
         data = dict(explicit)
         for k, d in fields(tree).items():
             e = expected(k, d, ctx)
             if e is not None:
-                need(k not in data or data[k] == e, "inconsistent binding for " + k)
+                need(k not in data or same(data[k],e), "inconsistent binding for " + k)
                 data[k] = e
             elif "properties" in d:
                 data[k] = build(d, data.get(k, {}))
             elif k not in data:
                 if "const" in d:
                     data[k] = d["const"]
-                elif d.get("required") is not False:
+                elif d.get("required") is not False and not optional(tree,k):
                     raise ValueError("supply plan.result." + k + " or write a task-specific exporter")
         return data
 
     out = build(spec, resolve_value(manual, ctx))
     out.setdefault("case_id", ctx["case_id"])
+    # For an open contract, fill the runtime's provenance fields without duplicating equivalent roles.
+    if not exact and not (isinstance(spec,dict) and spec.get("additionalProperties") is False):
+        roles = {standard(k) for k,d in walk(spec)} | {standard(k) for k in out}
+        for key in ("status","sources","uncertainty","change_log"):
+            if standard(key) not in roles:
+                out[key] = expected(key,{},ctx)
     return out
 
 
+def optional(tree,k):
+    return isinstance(tree,dict) and "properties" in tree and "required" in tree and isinstance(tree["required"],list) and k not in tree["required"]
+
+
 def validate(case, root, ctx=None):
-    obj = read_json(root / "result.json")
+    obj = read_json(root / "result.json",precise=True)
     need(
         isinstance(obj, dict)
         and obj.get("case_id") == case["case_id"]
@@ -253,11 +326,19 @@ def validate(case, root, ctx=None):
         if isinstance(v, float):
             need(math.isfinite(v), "nonfinite " + loc)
         if "enum" in d:
-            need(v in d["enum"], "unexpected enum " + loc)
+            need(any(same(v,x) for x in d["enum"]), "unexpected enum " + loc)
         if "const" in d:
-            need(v == d["const"], "wrong constant " + loc)
+            need(same(v,d["const"]), "wrong constant " + loc)
+        if isinstance(v,str):
+            need(d.get("minLength",0) <= len(v) <= d.get("maxLength",len(v)), "string length "+loc)
+        if type(v) in (int,float,Decimal):
+            for label in ("minimum","maximum","exclusiveMinimum","exclusiveMaximum"):
+                if type(d.get(label)) not in (int,float,Decimal):
+                    continue
+                x,y=Decimal(str(v)),Decimal(str(d[label]))
+                need({"minimum":x>=y,"maximum":x<=y,"exclusiveMinimum":x>y,"exclusiveMaximum":x<y}[label],loc+" violates "+label)
         if "properties" in d or (isinstance(v, dict) and "required" in d):
-            nested(v, d, loc + ".", check_role)
+            nested(v, d, loc + ".", check_role and standard(key) not in ("summary","field_quality"))
         if isinstance(v, list) and "items" in d:
             for i, x in enumerate(v):
                 value(x, descriptor(d["items"]), loc + f"[{i}]", "", False)
@@ -268,7 +349,7 @@ def validate(case, root, ctx=None):
             exp = expected(key, d, ctx)
             if exp is not None:
                 need(
-                    v == exp and type(v) == type(exp),
+                    same(v,exp),
                     "wrong artifact, action, count or value for " + loc,
                 )
         if (
@@ -291,9 +372,6 @@ def validate(case, root, ctx=None):
             "if",
             "pattern",
             "format",
-            "minLength",
-            "minimum",
-            "maximum",
         ):
             if clause in d:
                 notes.append(loc + ": inspect " + clause)
@@ -316,7 +394,7 @@ def validate(case, root, ctx=None):
             if k in data:
                 value(data[k], d, prefix + k, k, check_role)
             else:
-                need(d.get("required") is False, "missing " + prefix + k)
+                need(d.get("required") is False or optional(tree,k), "missing " + prefix + k)
 
     nested(obj, case["output_contract"], "")
     return sorted(set(notes))

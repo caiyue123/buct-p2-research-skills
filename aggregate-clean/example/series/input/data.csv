@@ -1,0 +1,12 @@
+id,metric,stat,v,u,store,qc
+００１,T,mean,６８０,°F,x10,ok
+001,T,mean,20,°C,direct,ok
+001,T,sd,18,°F,direct,ok
+002,L,mean,2.0004,cm,direct,ok
+002,L,mean,20,mm,direct,ok
+003,T,sd,−10,°C,x10,ok
+004,L,mean,ND,mm,direct,ok
+005,L,mean,0,mm,direct,ok
+006,T,mean,12,°C,direct,bad
+007,T,mean,3,°C,?,ok
+008,L,sd,25,mm,direct,ok

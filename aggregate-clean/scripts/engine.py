@@ -16,7 +16,7 @@ def emit(item, field, codes, flag, basis, trace=None):
     for code in codes:
         if code not in event["codes"]:
             event["codes"].append(code)
-        if flag and code not in ("normalize", "convert", "unchanged", "rounded"):
+        if flag and code not in ("normalize", "convert", "unchanged", "rounded", "decode_storage","category"):
             item["issues"].append([field, code])
     event["review"] |= flag
 
@@ -26,6 +26,19 @@ def resolve(r, row):
         return r
     chosen = r["rules"].get(row[r["by"]])
     return {**r, **chosen} if chosen is not None else None
+
+
+def amount(item, column, shown=False):
+    """Exact canonical value, before output rounding; never reparse through float."""
+    raw = item["out"][column]
+    if not raw or shown:
+        return frac(raw)
+    return frac(item["events"][column]["trace"].get("unrounded", raw))
+
+
+def block_value(item, column, values, shown):
+    v = item["out"][column]
+    return amount(item, column, shown) if column in values and v else v
 
 
 def row_rules(p, layout, s, names, line, raw):
@@ -49,6 +62,8 @@ def row_rules(p, layout, s, names, line, raw):
     record = dict(
         source=s["path"], line=line, names=names, raw=source, out=out, events={}, issues=[], checks=[]
     )
+    if hasattr(raw,"loc"):
+        record.update(pointers=raw.loc,raw_types=raw.kinds)
     for k in columns:
         if k in values:
             continue
@@ -59,6 +74,9 @@ def row_rules(p, layout, s, names, line, raw):
             v, reason, flag = metadata(orig[k], r)
         out[k] = v
         emit(record, k, [reason], flag, r.get("basis", p["basis"]))
+        if record.get("raw_types",{}).get(names[k])=="null":
+            need(not v, "JSON null cannot be imputed: "+k)
+            emit(record,k,["json_null"],False,r.get("basis",p["basis"]))
     # All unit rules read the same immutable snapshot. Do not convert a shared unit twice.
     before = out.copy()
     unit_updates = {}
@@ -76,10 +94,16 @@ def row_rules(p, layout, s, names, line, raw):
             )
             continue
         r = {**p.get("format", {}), **rule}
+        if "role_by" in r:
+            select, mapping = next(iter(r["role_by"].items()))
+            r["role"] = mapping.get(before[select], r.get("role", "value"))
         u = r.get("unit")
         value, label, codes, review, trail = measure(
-            orig[k], r, before.get(u, ""), fields.get(u, {}), before
+            orig[k], r, before.get(u, ""), fields.get(u, {}), before,
+            json_null=record.get("raw_types",{}).get(names[k])=="null"
         )
+        if r.get("role_by"):
+            trail["stat_role"] = r["role"]
         if k in pieces and pieces[k][0] == "unparsed":
             value, codes, review = (
                 "",
@@ -97,6 +121,9 @@ def row_rules(p, layout, s, names, line, raw):
             trail["metric"] = before[r["by"]]
         out[k] = value
         emit(record, k, codes, review, r.get("basis", p["basis"]), trail)
+        if record.get("raw_types",{}).get(names[k])=="null":
+            need(not value, "JSON null cannot be imputed: "+k)
+            emit(record,k,["json_null"],False,r.get("basis",p["basis"]))
     for u, value in unit_updates.items():
         if value != out[u]:
             bad = any(
@@ -110,13 +137,18 @@ def row_rules(p, layout, s, names, line, raw):
         record["events"][field]["basis"] += " / " + basis
     for n, check in enumerate(p.get("checks", [])):
         a, b = check["left"], check["right"]
-        if not all(out[k] == v for k, v in check.get("when", {}).items()):
+        rounded = check.get("use_display", False)
+        if not all(
+            (bool(out[k]) and amount(record, k, rounded) == frac(v))
+            if k in values and v != "" else out[k] == v
+            for k, v in check.get("when", {}).items()
+        ):
             record["checks"].append("not_applicable")
         elif not out[a] or not out[b]:
             record["checks"].append("missing")
         else:
-            limit = frac(out[b]) * frac(check.get("scale", 1)) + frac(check.get("offset", 0))
-            hit = OPS[check["op"]](frac(out[a]), limit)
+            limit = amount(record, b, rounded) * frac(check.get("scale", 1)) + frac(check.get("offset", 0))
+            hit = OPS[check["op"]](amount(record, a, rounded), limit)
             record["checks"].append("flag" if hit else "pass")
             if hit:
                 try:
@@ -132,7 +164,10 @@ def row_rules(p, layout, s, names, line, raw):
                 for k in {a, b}:
                     if check["basis"] not in record["events"][k]["basis"]:
                         record["events"][k]["basis"] += " / " + check["basis"]
-    record["key"] = [out[k] for k in keys]
+    record["key"] = [
+        record["events"][k]["trace"].get("unrounded", out[k])
+        if k in values and not p.get("compare_rounded") else out[k] for k in keys
+    ]
     missing_key = [
         k
         for k in keys
@@ -149,11 +184,21 @@ def row_rules(p, layout, s, names, line, raw):
     return record
 
 
-def signature(rec, compare, values, blank_equal, compare_rounded=False):
+def signature(rec, compare, values, blank_equal, compare_rounded=False, blank_by_reason=False):
     for k in compare:
         v = rec["out"][k]
         ev = rec["events"][k]
         if not v and not blank_equal:
+            registered = [x for x in ev["codes"] if x.startswith("missing:")]
+            # A structural absence is not a physical reading. A spelling or unit belonging to
+            # the adjacent value cannot distinguish two such absences when the work order
+            # explicitly compares their meanings. Invalid or unexpected values stay separate.
+            if blank_by_reason and "not_applicable" in ev["codes"] and not ev["review"]:
+                yield ("structural_blank",)
+                continue
+            if blank_by_reason and registered and not ev["review"]:
+                yield ("declared_blank", *registered)
+                continue
             # Incomplete evidence is not proof that two empty cells denote the same observation.
             yield (
                 tuple(ev["codes"]),
@@ -172,11 +217,12 @@ def check_near(p, kept, values, header):
     if "near" not in p:
         return []
     spec = p["near"]
-    only(spec, ["field", "within", "distance", "basis"], "near")
+    only(spec, ["field", "within", "distance", "basis", "use_display"], "near")
+    need(type(spec.get("use_display", False)) is bool, "near.use_display must be boolean")
     k = spec["field"]
     blocks = spec["within"]
     need(
-        k in values and blocks and set(blocks) <= set(header) and spec.get("basis"),
+        k in values and isinstance(blocks, list) and blocks and k not in blocks and set(blocks) <= set(header) and spec.get("basis"),
         "near needs field, within and basis",
     )
     for over in values[k].get("rules", {}).values() or [{}]:
@@ -190,10 +236,11 @@ def check_near(p, kept, values, header):
     grouped = defaultdict(list)
     pairs = []
     for idx, rec in enumerate(kept):
-        block = tuple(rec["out"][c] for c in blocks)
-        if not all(block) or not rec["out"][k] or rec["events"][k]["review"] or not rec["valid_key"]:
+        shown = spec.get("use_display", False)
+        block = tuple(block_value(rec, c, values, shown) for c in blocks)
+        if any(x == "" for x in block) or not rec["out"][k] or rec["events"][k]["review"] or not rec["valid_key"]:
             continue
-        grouped[block].append((frac(rec["out"][k]), idx))
+        grouped[block].append((amount(rec, k, shown), idx))
     for items in grouped.values():
         items.sort()
         start = 0
@@ -223,7 +270,7 @@ def execute(p, layout):
             all_rows.append(rec)
             if keys and rec["valid_key"]:
                 blocks[
-                    tuple(decimal(rec["out"][k]) if k in values else rec["out"][k] for k in keys)
+                    tuple(block_value(rec, k, values, p.get("compare_rounded", False)) for k in keys)
                 ].append(rec)
     groups = []
     compare = list(dict.fromkeys([*(p.get("compare") or header), *keys]))
@@ -234,7 +281,8 @@ def execute(p, layout):
         signatures = [
             tuple(
                 signature(
-                    x, compare, values, p.get("blank_equal", False), p.get("compare_rounded", False)
+                    x, compare, values, p.get("blank_equal", False), p.get("compare_rounded", False),
+                    p.get("blank_by_reason", False)
                 )
             )
             for x in part
