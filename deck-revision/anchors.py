@@ -195,6 +195,38 @@ def read_cell(data,row,metric,unit,column=None,subrow=None,peers=()):
     return dict(value=value,unit=u,boxes=boxes)
 
 
+def paired_columns(pdf,page,box,row,value,baseline):
+    """Read two named, unitless columns of the same PDF row, before seeing the expected numbers."""
+    data=words(pdf,page,box)
+    label=only(labels(data,row),"study row")
+    heads=[w for w in data if w.x>label.x1 and w.y<label.y-.6*label.height]
+    def heading(parts):
+        # Single header, or a symbol with an adjacent, possibly lowered qualifier.
+        if isinstance(parts,str):parts=[parts]
+        require(isinstance(parts,list) and 1<=len(parts)<=2 and
+                all(isinstance(k,str) and k.strip() for k in parts),"specify one header or a symbol and qualifier")
+        candidates=list(labels(heads,parts[0],strict=True))
+        if len(parts)==2:
+            tails=list(labels(heads,parts[1],strict=True))
+            candidates=[Word(' '.join(parts),a.x0,min(a.y0,b.y0),b.x1,max(a.y1,b.y1))
+                      for a in candidates for b in tails
+                      if -.4<=b.x0-a.x1<=.6*a.height and abs(a.y-b.y)<=.6*max(a.height,b.height)]
+        return only(candidates,"study header")
+    def cell(parts):
+        head=heading(parts)
+        beneath=[w for w in data if aligned(w,label) and head.x0<=w.x<=head.x1]
+        target=only(beneath,"study cell under "+head.text)
+        require(target.x0>label.x1 and target.x0<=head.x<=target.x1,"off-centre or split study cell")
+        require(not any(w!=target and aligned(w,target) and w.x0<=target.x1+.35*target.height
+                        and w.x1>=target.x0-.35*target.height for w in data),"inspect nearby unit, sign or annotation")
+        token=target.text.replace("−","-")
+        require(re.fullmatch(NUM,token),"only bare dimensionless numbers can be paired")
+        return dict(header=head.record(),cell=target.record(),number=token)
+    a=cell(value)
+    b=cell(baseline)
+    require(a["cell"]["box"]!=b["cell"]["box"],"expected two distinct columns")
+    return dict(page=page,row=label.record(),value=a,baseline=b)
+
 def locate(pdf,page,**spec):
     data=words(pdf,page,spec.pop("box",None))
     return dict(page=page,**read_cell(data,**spec))

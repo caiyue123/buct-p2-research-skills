@@ -2,6 +2,7 @@
 from io import BytesIO
 from zipfile import ZipFile
 from decimal import Decimal
+from copy import deepcopy
 from hashlib import sha256
 from lxml import etree as ET
 import math
@@ -18,16 +19,78 @@ def require(ok,msg):
         raise ValueError(msg)
 
 
+def combine_edits(edits, shapes):
+    """Resolve operations against one immutable page, before changing any native objects."""
+    groups={}
+    for op in edits:
+        key=op["id"]
+        require(type(key) is int and key>0, "use an integer shape id")
+        cell=op.get("cell")
+        if "cell" in op:
+            require(isinstance(cell,list) and len(cell)==2 and all(type(i) is int and i>=0 for i in cell),
+                    "use [row,column] for a cell")
+        groups.setdefault((key,tuple(cell or [])),[]).append(op)
+    out=[]
+    for (key,cell),ops in groups.items():
+        hits=[s for s in shapes if s["id"]==key]
+        require(len(hits)==1, "missing or ambiguous object "+str(key))
+        shape=hits[0]
+        if any("series" in op or "patches" in op for op in ops):
+            require(len(ops)==1 and "point" not in ops[0],"do not mix a full edit and individual operations")
+            out.append(ops[0])
+            continue
+        if not any("point" in op for op in ops):
+            if len(ops)==1:
+                out.append(ops[0])
+            else:
+                entry=dict(id=key,patches=[{k:v for k,v in op.items() if k not in ("id","cell")} for op in ops])
+                if cell:
+                    entry["cell"]=list(cell)
+                out.append(entry)
+            continue
+        require("chart" in shape and not cell and all("point" in op for op in ops),"invalid chart target")
+        chart=shape["chart"]
+        series=deepcopy(chart["series"])
+        bands=[]
+        seen=set()
+        for op in ops:
+            j,k=op["point"]
+            require(type(j)==type(k)==int and 0<=j<len(series) and 0<=k<len(series[j][1]),
+                    "zero-based chart point out of range")
+            require((j,k) not in seen,"duplicate chart point")
+            seen.add((j,k))
+            require(op["category"]==chart["categories"][k],"wrong chart category")
+            require(op["series_name"]==series[j][0],"wrong chart series")
+            a=series[j][1][k]
+            require(a is not None and Decimal(str(a))==Decimal(str(op["old"])),"check old chart point")
+            b=float(op["new"])
+            if 'band' in op:
+                require(j==0,"custom interval correction is single series")
+                bands.append(dict(op["band"],index=k))
+            require(math.isfinite(b) and Decimal(str(op["new"]))==Decimal(str(b)) and (b!=a or 'band' in op),
+                    "unchanged, invalid or unrepresentable chart point")
+            series[j][1][k]=b
+        if bands:require(len(bands)==len(ops),"name the reported uncertainty for each correction")
+        patch=dict(id=key,before=chart,categories=chart["categories"],series=series)
+        if bands:patch['interval_edits']=bands
+        out.append(patch)
+    return out
+
+
 def edit_span(text,op):
     old,new=op["old"],op["new"]
     require(isinstance(old,str) and isinstance(new,str) and old and old!=new
-            and text.count(old)==1, "expected one nontrivial exact edit")
-    i=text.index(old)
+            and not re.search(r"[\x00-\x08\x0a-\x1f]",old+new), "expected one single-line exact edit")
+    pre,post=op.get("prefix",""),op.get("suffix","")
+    matches=[m.start() for m in re.finditer("(?="+re.escape(old)+")",text)
+             if text[:m.start()].endswith(pre) and text[m.start()+len(old):].startswith(post)]
+    require(len(matches)==1, "expected one original match, check old and optional prefix/suffix")
+    i=matches[0]
     prior,tail=text[:i],text[i+len(old):]
     if op.get("identifier"):
         require(not re.search(r"[A-Za-z0-9_]\Z",prior) and not re.match(r"[A-Za-z0-9_]",tail),
                 "partial identifier")
-        return
+        return i
     if re.match(r"[-+−]?\d",old):
         require(not re.search(r"(?:[A-Za-z0-9_.+−-]|\d,|[−+-]\s+)$",prior),
                 "incomplete number or identifier")
@@ -48,6 +111,75 @@ def edit_span(text,op):
             require(not re.match(r"[A-Za-z0-9_/·^²³⁻⁰¹⁴-⁹]|\s*(?:[·/^*]|[A-Za-z]+[⁻²³])",tail),"incomplete unit")
         if re.match(r"[A-Za-z]",old):
             require(not re.search(r"[A-Za-z0-9_]$",prior),"partial identifier")
+    return i
+
+
+def replace_text(tf,op):
+    """Edit disjoint spans in original coordinates. Keep all run properties, fields and breaks."""
+    from difflib import SequenceMatcher
+    from pptx.oxml.ns import qn
+    text=tf.text
+    patches=op.get("patches",[op])
+    require(patches,"empty text edit")
+    edits=[]
+    for patch in patches:
+        start=edit_span(text,patch)
+        edits.append((start,start+len(patch["old"]),patch["new"]))
+    edits.sort()
+    require(all(b<=c for (_,b,_),(c,_,_) in zip(edits,edits[1:])),"overlapping text edits")
+
+    runs=[]
+    owner=[]
+    for i,p in enumerate(tf.paragraphs):
+        if i: owner.append(None)
+        for elm in p._p.content_children:
+            ordinary=elm.tag==qn("a:r")
+            owner.extend([len(runs) if ordinary else None]*len(elm.text))
+            if ordinary:runs.append(elm)
+    require(len(owner)==len(text),"unknown text container")
+    # Map each unchanged character back to its existing run. Never migrate a unit into
+    # the number or vice versa when digits are inserted exactly at a run boundary.
+    pieces=list(text)
+    log=[]
+    for i,end,new in edits:
+        old=text[i:end]
+        require(None not in owner[i:end],"field or line break inside edit")
+        log.append(dict(offset=i,old=old,new=new,runs=sorted(set(owner[i:end]))))
+        if len(old)==len(new):
+            pieces[i:end]=list(new)
+            continue
+        for tag,a,b,c,d in SequenceMatcher(None,old,new,autojunk=False).get_opcodes():
+            if tag=="equal":continue
+            if tag=="insert":
+                # If text is inserted before the first digit, bind it to the number.
+                right=a==0 or (a<len(old) and old[a].isdigit() and not old[a-1].isdigit())
+                if right:
+                    pieces[i+a]=new[c:d]+pieces[i+a]
+                else:
+                    pieces[i+a-1]+=new[c:d]
+                continue
+            if tag=="replace" and b-a!=d-c:
+                props={ET.tostring(runs[j].rPr,method="c14n",exclusive=True)
+                       if runs[j].rPr is not None else b"" for j in set(owner[i+a:i+b])}
+                require(len(props)==1,"unequal-length rewrite spans distinct styles, split the edit")
+            pieces[i+a:i+b]=list(new[c:d]) if b-a==d-c else [new[c:d]]+[""]*(b-a-1)
+    target=text
+    for a,b,new in reversed(edits):target=target[:a]+new+target[b:]
+    require("".join(pieces)==target,"text plan drift")
+    groups=[[] for _ in runs]
+    for j,chunk in zip(owner,pieces):
+        if j is not None:groups[j].append(chunk)
+    before=[r.text for r in runs]
+    try:
+        for r,old,chunks in zip(runs,before,groups):
+            value="".join(chunks)
+            if value!=old:r.text=value
+        require(tf.text==target,"native run text drift")
+    except Exception:
+        for r,value in zip(runs,before):
+            if r.text!=value:r.text=value
+        raise
+    return dict(text_edits=log,**({"cell":op["cell"]} if "cell" in op else {}))
 
 
 def coords(formula,n):
@@ -84,6 +216,16 @@ def _cache(ref,n,numeric):
         require(0<=index<n and index not in points,"invalid or repeated chart point index")
         points[index]=_only(pt,"v")
     return [points.get(i) for i in range(n)]
+
+
+def _same_native(raw,value):
+    """OOXML may print a stored double as 95.57 in a chart and 95.56999999999999 in Excel."""
+    a,b=Decimal(raw),Decimal(str(value))
+    if not (a.is_finite() and b.is_finite()):return False
+    if a==b:return True
+    # Only accept a different literal if it round-trips to the exact same stored
+    # nonzero binary64 number. Never use a loose tolerance, or coerce large IDs.
+    return 0<abs(b)<2**53 and Decimal(str(float(a)))==b and float(a)==float(b)
 
 
 def chart_bindings(chart):
@@ -141,7 +283,7 @@ def chart_bindings(chart):
                 elif numeric:
                     require(type(actual) in (int,float) and math.isfinite(actual)
                             and pt.text and want is not None,message)
-                    require(Decimal(pt.text)==Decimal(str(actual))==Decimal(str(want)),message)
+                    require(_same_native(pt.text,actual) and Decimal(str(actual))==Decimal(str(want)),message)
                 else:
                     require((pt.text or "")==("" if actual is None else str(actual))==str(want),message)
             return sheet,path,addresses,points
@@ -197,7 +339,7 @@ def rewrite_book(blob,patches):
                     require(cell is not None and cell.get("t","n")=="n" and cell.find(X+"f") is None,
                             "refuse changing formula or non-numeric cell "+addr)
                     values=cell.findall(X+"v")
-                    require(len(values)==1 and Decimal(values[0].text)==Decimal(str(a)),"source cell drift "+addr)
+                    require(len(values)==1 and _same_native(values[0].text,a),"source cell drift "+addr)
                     values[0].text=str(b)
                 data=ET.tostring(root,encoding="UTF-8",xml_declaration=True)
             out.writestr(item,data)
@@ -212,6 +354,11 @@ def update_chart(chart,op):
             "category changes or duplicate labels require explicit remapping")
     require(len(op["series"])==len(before["series"])==len(chart.series),"changed series count")
     rows=chart_bindings(chart)
+    if op.get("interval_edits"):
+        from amend import correct
+        return correct(chart,op,rows)
+    if chart._chartSpace.find(".//"+C+"errBars") is not None and any("±" in x for x in cats):
+        raise ValueError("correct the linked mean, label and uncertainty together via reading and old_pm")
     changes=[]
     patches={}
     staged=[]

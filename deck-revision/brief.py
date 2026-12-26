@@ -1,6 +1,7 @@
 """Read a real case and build an editable skeleton. No inferred scientific answers."""
 import argparse
 from pathlib import Path
+from workorder import normalized,schedule
 from deck import inventory, load, save, sha, ensure, extract
 
 
@@ -13,8 +14,9 @@ def read_field(order, names, required=True):
 
 
 def parse(order):
+    order=normalized(order)
     mode=read_field(order,("mode","task_mode"))
-    ensure(mode in ("build","edit","notes"),"map this mode explicitly before execution")
+    ensure(mode in ("build","edit","notes","transfer"),"map this mode explicitly before execution")
     n=read_field(order,("count","slide_count","total_slides"))
     seconds=read_field(order,("seconds","total_seconds","duration_seconds"),False)
     if "duration_minutes" in order:
@@ -28,7 +30,17 @@ def parse(order):
     roles=order.get("roles")
     if roles is not None:
         ensure(isinstance(roles,list) and len(roles)==n,"page role count")
+    if "required_layouts" in order:
+        ensure('required_layout' not in order and isinstance(order['required_layouts'],list) and
+               len(order['required_layouts'])==n,"use one layout rule or one entry per slide")
+    if mode=='transfer':
+        ensure(not any(k in order for k in ('required_targets','allowed_targets','allowed_objects',
+                   'allowed_pages','required_notes_pages','notes_only') if order.get(k) is not None),
+               "full transfer with partial locks needs explicit handling")
     return mode,n,seconds,audience
+
+def layout_rule(order,i):
+    return order['required_layouts'][i] if "required_layouts" in order else order.get("required_layout")
 
 
 def shortlist(layouts,size=None):
@@ -78,7 +90,7 @@ def bind(path):
 
 def prepare(case_path,order_path,template,out,start=None,material=None,papers=()):
     case=load(case_path)
-    order=load(order_path)
+    order=normalized(load(order_path))
     mode,n,seconds,audience=parse(order)
     ensure(case["case_id"] and case["output_contract"],"read the actual case contract")
     ensure(order.get("case_id",case["case_id"])==case["case_id"],"wrong work order")
@@ -93,20 +105,22 @@ def prepare(case_path,order_path,template,out,start=None,material=None,papers=()
     if material: inputs["material"]=bind(material)
     for i,path in enumerate(papers,1):
         inputs[f"paper{i}"]=bind(path)
-    plan=dict(case_id=case["case_id"],mode="build" if mode=="build" else "edit",count=n,
+    plan=dict(case_id=case["case_id"],mode="edit" if mode=="notes" else mode,count=n,
               seconds=seconds,audience=audience,template=inputs["template"]["file"],
               pages=[],bound_inputs=inputs)
     if start: plan["start"]=inputs["start"]["file"]
+    timing=schedule(order,n,seconds)
     for i in range(n):
-        page=dict(claim="",sources=[],seconds=seconds//n+(i<seconds%n))
+        page=dict(claim="",sources=[],seconds=timing["seconds"][i])
         if order.get("roles"): page["role"]=order["roles"][i]
-        if start:
+        if start and mode!='transfer':
             page["edits"]=[]
         else:
-            choice=choose(layouts,str(page.get("role","")),order.get("required_layout"))
+            choice=choose(layouts,str(page.get("role","")),layout_rule(order,i))
             if choice:
                 page.update(master=choice["master"],layout=choice["layout"])
-            page.update(items=[],notes="")
+            if mode=='transfer':page['map']={}
+            else:page.update(items=[],notes="")
         plan["pages"].append(page)
     out.mkdir(parents=True,exist_ok=False)
     save(out/"plan.json",plan)
@@ -123,7 +137,7 @@ def enforce(plan,base):
     for item in refs.values():
         ensure(sha(base/item["file"])==item["sha256"],"bound input changed: "+Path(item["file"]).name)
     case=load(base/refs["case"]["file"])
-    order=load(base/refs["order"]["file"])
+    order=normalized(load(base/refs["order"]["file"]))
     mode,n,seconds,audience=parse(order)
     ensure((case["case_id"],n,seconds,audience)==tuple(plan[k] for k in ("case_id","count","seconds","audience")),
            "case, count, duration or audience differs from work order")
@@ -131,21 +145,36 @@ def enforce(plan,base):
     for key in ("template","start"):
         if key in refs:
             ensure((base/plan[key]).resolve()==(base/refs[key]["file"]).resolve(),"changed "+key)
+    ensure(len(plan["pages"])==n,"verify the number of planned slides")
+    timing=schedule(order,n,seconds)
+    if timing["source"]=="slide_seconds":
+        ensure([p["seconds"] for p in plan["pages"]]==timing["seconds"],"per-slide seconds differ from work order")
+    layouts=None
     for i,page in enumerate(plan["pages"],1):
-        if mode=="build" and "required_layout" in order:
-            if i==1:
-                lock=choose(shortlist(inventory(base/refs["template"]["file"])["layouts"]),required=order["required_layout"])
+        required=layout_rule(order,i-1)
+        if mode in ("build","transfer") and required is not None:
+            if layouts is None:layouts=shortlist(inventory(base/refs["template"]["file"])["layouts"])
+            lock=choose(layouts,required=required)
             ensure([page.get("master",0),page.get("layout")]==[lock["master"],lock["layout"]],"wrong required layout")
         if order.get("roles"):
             ensure(page.get("role")==order["roles"][i-1],"wrong page role")
         edits=page.get("edits",[])
+        if mode=="transfer":
+            ensure(isinstance(page.get('map'),dict) and page['map'] and
+                   not any(k in page for k in ('talk','story','items','edits','notes')),
+                   "transfer requires an explicit object map. Keep original speaker notes and content.")
         if mode=="notes" or order.get("notes_only") is True:
             ensure(not edits,"notes-only mode forbids visual edits")
         if mode!="build" and "notes" in page and "notes_pages" in order:
             ensure(i in order["notes_pages"],"notes outside authorized pages")
+        if mode!="build" and "allowed_pages" in order and (edits or "notes" in page):
+            ensure(i in order["allowed_pages"],"page outside authorized range")
         if mode!="build" and "allowed_objects" in order:
             allowed=order["allowed_objects"].get(str(i),[])
             ensure(all(op["id"] in allowed for op in edits),"object outside authorized range")
+    if mode!="build":
+        from workorder import targets
+        targets(order,plan["pages"])
 
 
 if __name__=="__main__":

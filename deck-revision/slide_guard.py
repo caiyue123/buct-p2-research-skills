@@ -105,7 +105,8 @@ def figure(item,base):
     args=["-f",p,"-l",p]
     def invoke(args):
         return subprocess.run(args,check=True,timeout=40,capture_output=True).stdout
-    tree=ET.fromstring(invoke(["pdftotext",*args,"-bbox",str(src),"-"]))
+    from anchors import bbox_xml
+    tree=bbox_xml(invoke(["pdftotext",*args,"-bbox",str(src),"-"]))
     page=tree.find(".//{*}page")
     if page is None or x+w>float(page.get("width")) or y+h>float(page.get("height")):raise ValueError("clip outside paper")
     words=[]
@@ -113,14 +114,48 @@ def figure(item,base):
         a,b,c,d=[float(word.attrib[k]) for k in ("xMin","yMin","xMax","yMax")]
         if x<=a and y<=b and c<=x+w and d<=y+h:words.append(word.text or "")
     required=item["retain"]
-    if not required or not isinstance(required,list):raise ValueError("specify required labels, axes or scales")
+    if not isinstance(required,list) or not required or not all(isinstance(k,str) and k.strip() for k in required):
+        raise ValueError("specify required labels, axes or scales")
+    method=item.get("labels_by","text")
+    if method not in ("text","visual"):raise ValueError("labels_by must be text or visual")
     found=" ".join(words).split()
-    for key in required:
+    for key in required if method=="text" else []:
         tokens=key.split()
         if not tokens or not any(found[i:i+len(tokens)]==tokens for i in range(len(found))):
             raise ValueError("missing or clipped figure label "+key)
-    crop=["-x",str(math.floor(x*3)),"-y",str(math.floor(y*3)),"-W",str(math.ceil((x+w)*3)-math.floor(x*3)),"-H",str(math.ceil((y+h)*3)-math.floor(y*3))]
+    # Aim at about 1000 px across compact vector panels. No resampling of a previously rendered crop.
+    scale=min(8,max(3,math.ceil(1000/max(w,h))))
+    left,top=math.floor(x*scale),math.floor(y*scale)
+    crop=["-x",str(left),"-y",str(top),"-W",str(math.ceil((x+w)*scale)-left),"-H",str(math.ceil((y+h)*scale)-top)]
     with tempfile.TemporaryDirectory() as td:
         stem=Path(td)/"extract"
-        invoke(["pdftoppm",*args,"-singlefile","-r","216",*crop,"-png",str(src),str(stem)])
-        return stem.with_suffix(".png").read_bytes()
+        path=stem.with_suffix(".png")
+        renderer=item.get("crop_renderer","poppler")
+        if renderer=="poppler":
+            result=subprocess.run(["pdftoppm",*args,"-singlefile","-r",str(72*scale),*crop,"-png",str(src),str(stem)],
+                                  capture_output=True,timeout=40,check=True)
+            if any(q in result.stderr.lower() for q in (b"no display font",b"missing font",b"couldn't find a font")):
+                print("Check exported symbols and ticks for",item["figure_id"],
+                      "(source PDF font warning). If needed, try crop_renderer=pdfium.")
+        elif renderer=="pdfium":
+            try:import pypdfium2 as pdfium
+            except ImportError as e:
+                raise ValueError("optional pypdfium2 unavailable. Use the default crop only if legible.") from e
+            with pdfium.PdfDocument(str(src)) as doc:
+                original=doc[int(p)-1]
+                try:
+                    pw,ph=original.get_size()
+                    if max(abs(pw-float(page.get("width"))),abs(ph-float(page.get("height"))))>.25:
+                        raise ValueError("different PDF page boxes. Check the original before changing renderer")
+                    margins=(left/scale,max(0,ph-math.ceil((y+h)*scale)/scale),
+                             max(0,pw-math.ceil((x+w)*scale)/scale),top/scale)
+                    bmp=original.render(scale=scale,crop=margins)
+                    try:bmp.to_pil().save(path)
+                    finally:bmp.close()
+                finally:original.close()
+        else:raise ValueError("choose poppler or pdfium for crop_renderer")
+        from PIL import Image,ImageStat
+        with Image.open(path) as image:
+            if min(image.size)<20 or max(ImageStat.Stat(image.convert("RGB")).stddev)<.6:
+                raise ValueError("empty or tiny figure crop")
+        return path.read_bytes()

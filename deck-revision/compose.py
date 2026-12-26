@@ -1,8 +1,54 @@
-"""Optional, template-aware expansion of a compact brief. Only for unlocked body regions."""
+"""Fill real template placeholders, or lay out a free body where explicitly allowed."""
 from pathlib import Path
 import argparse
 from deck import inventory,load,save,ensure
 from brief import shortlist,enforce
+
+
+def _panels(page,s,layout):
+    from story_style import paragraphs,fit_title
+    get=lambda slot:layout["boxes"][str(slot)]
+    slots=sorted(layout["body_slots"],key=lambda n:get(n)[:2])
+    ensure(len(s["panels"])==len(slots)>0,"supply one panel per actual content slot")
+    panels=[dict(part) if isinstance(part,dict) else dict(text=part) for part in s["panels"]]
+    for item in panels:item.setdefault("kind","text")
+    if s.get("cite"):
+        recipient=next((x for x in reversed(panels) if x["kind"]=="text" and not x.get("cite")),None)
+        ensure(recipient is not None,"put the citation in an available text panel or use explicit items")
+        recipient["cite"]=s["cite"]
+    title_slot=layout["title_slots"][0]
+    title=dict(kind="text",slot=title_slot,text=s.get("title") or page["claim"])
+    if "title_pt" in s:title["pt"]=s["title_pt"]
+    if any(part.get(k) for part in panels for k in ("lead","kicker","compact","focus","cite")):
+        title.setdefault("pt",fit_title(title["text"],get(title_slot)))
+        title["bold"]=True
+    items=[title]
+    for slot,item in zip(slots,panels):
+        ensure("box" not in item and "slot" not in item,"panels use actual slots")
+        kind=item["kind"]
+        typ=layout["kinds"][str(slot)]
+        ensure(typ in ("OBJECT","BODY") or (typ,kind) in
+               (("PICTURE","image"),("PICTURE","paper_figure"),("TABLE","table"),("CHART","chart")),
+               f"slot {slot} is {typ}, cannot fill with {kind}")
+        if kind=="text" and (item.get("lead") or item.get("kicker") or item.get("cite") or item.get("guide_colors")):
+            paragraphs(item,get(slot))
+        elif kind!="text":
+            ensure(not any(item.get(k) for k in ("cite","lead","kicker")),"place captions in a text panel")
+            item["story_style"]="bind"
+            if kind=="table" and (item.get("compact") or "focus" in item or item.get("heading_rows") or item.get("highlights")):
+                item["story_style"]="table"
+        if "accent" in s:item.setdefault("accent",s["accent"])
+        items.append(dict(item,slot=slot))
+    # Equal-height text slots on the same row share their first baseline.
+    lines={}
+    for part in items:
+        if part.get("story_style")=="text":
+            x,y,w,h=get(part["slot"])
+            lines.setdefault((round(y,2),round(h,2)),[]).append(part)
+    for row in lines.values():
+        margin=min(p["top_pt"] for p in row)
+        for part in row:part["top_pt"]=margin
+    return items
 
 
 def expand(plan,base):
@@ -12,6 +58,10 @@ def expand(plan,base):
     layouts=shortlist(spec["layouts"],spec["size"])
     w,h=spec["size"]
     for i,page in enumerate(plan["pages"],1):
+        if "talk" in page:
+            from talk import arrange
+            arrange(page,layouts)
+            continue
         if "story" not in page: continue
         s=page.pop("story")
         if "panels" in s:
@@ -19,19 +69,8 @@ def expand(plan,base):
             opt=next((x for x in layouts if [x["master"],x["layout"]]==ref),None)
             ensure(opt and opt["title_slots"] and not opt["subtitle_slots"],"choose content layout")
             ensure(not opt["caution"],"template slots overlap or exceed canvas, inspect and place items explicitly")
-            slots=sorted(opt["body_slots"],key=lambda n:(opt["boxes"][str(n)][0],opt["boxes"][str(n)][1]))
-            ensure(len(s["panels"])==len(slots)>0,"supply one panel per actual content slot")
             page.update(master=ref[0],layout=ref[1])
-            items=[dict(kind="text",slot=opt["title_slots"][0],text=s["title"])]
-            if "title_pt" in s:items[0]["pt"]=s["title_pt"]
-            for slot,part in zip(slots,s["panels"]):
-                item=dict(part) if isinstance(part,dict) else dict(kind="text",text=part)
-                ensure("box" not in item and "slot" not in item,"panels use actual slots")
-                ensure(opt["kinds"][str(slot)] in ("OBJECT","BODY") or
-                       (opt["kinds"][str(slot)],item["kind"]) in (("PICTURE","image"),("PICTURE","paper_figure"),("TABLE","table"),("CHART","chart")),
-                       "check typed placeholder before use")
-                items.append(dict(item,slot=slot))
-            page["items"]=items
+            page["items"]=_panels(page,s,opt)
             continue
         options=[x for x in layouts if x["title_slots"] and not x["body_slots"] and not x["subtitle_slots"]]
         if "use_layout" in s:

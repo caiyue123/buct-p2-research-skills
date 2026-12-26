@@ -18,13 +18,23 @@ def reviewed(draft,src,review):
     ensure(not draft["exceptions"],"resolve draft exceptions before completion")
     final=deepcopy(draft)
     checks=final["compliance_checks"]
-    if checks["mode"]=="edit":
+    if checks["mode"] in ("edit","transfer"):
         ensure(checks.get("differences") and checks.get("before_pdf_sha256"),"compare before PDF first")
     pages=report["pages"]
     ensure(isinstance(pages,list) and len(pages)==checks["pages"],"review every page")
     for i,p in enumerate(pages,1):
         ensure(p["slide"]==i and all(isinstance(p.get(k),str) and p[k].strip()
                for k in ("visual","source_check","preservation")),"incomplete page review")
+        from verify_result import figure_checks
+        figure_checks(checks,p,i)
+        responses=[p[k].strip() for k in ("visual","source_check","preservation")]
+        ensure(len(set(responses))>1,"give separate visual, source and preservation observations on page "+str(i))
+        unresolved=[v for v in checks.get("measurements",[])+checks.get("semantic_review",[])
+                    if v["slide"]==i and v["status"]=="review"]
+        page=final["content_map"][i-1]
+        if "numeric_trace" in page:
+            page["review_record"]=dict(manual_checks=p,flagged_entries=len(unresolved),
+                automatic_unresolved=[v['number'] for v in page["numeric_trace"] if v["basis"]=="inspect"])
     checks.update(manual_visual_review="reviewed",page_review=pages)
     final["status"]="completed"
     return final
@@ -38,8 +48,8 @@ def publish(case_file,run,dest,review=None,plan=None):
         ensure(plan is not None,"supply --plan for the bound work order")
     keys=case["output_contract"]
     public={"case_id","status","editable_source","export_artifact","content_map","compliance_checks","exceptions"}
-    ensure(isinstance(keys,list) and all(isinstance(k,str) for k in keys)
-           and len(keys)==len(public) and set(keys)==set(draft)==public,
+    from workorder import contract
+    ensure(contract(keys)==set(draft)==public,
            "different contract: adapt field names, types and filenames explicitly")
     ensure(draft["case_id"]==case["case_id"],"wrong case")
     ensure(draft["status"]=="partial" and draft["compliance_checks"]["manual_visual_review"]=="pending",

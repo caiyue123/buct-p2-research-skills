@@ -11,7 +11,7 @@
 | [系列图一致性](series-style/SKILL.md) | 素材与插槽、箭头方向和复用计划 | [验证](series-style/SUBMISSION.md) |
 | [科研图标签校对](figure-label-guard/SKILL.md) | 局部差异、保护区与逐字回读 | [验证](figure-label-guard/SUBMISSION.md) |
 | [论文转学术 PPT](paper-to-talk/SKILL.md) | 逐页主张与原文、原生表格、讲稿和实际导出画面 | [制稿手册](paper-to-talk/session.md) · [改稿示例](paper-to-talk/craft.md) |
-| [演示稿局部编辑](deck-revision/SKILL.md) | 原生对象、备注和框外像素变化 | [示例](deck-revision/usage.md) |
+| [学术 PPT 生成与编辑 7.5](deck-revision/SKILL.md) | 论文与模板制稿、讲稿查表、原生图与误差线联动勘误、授权区外画面对比 | [试用示例](deck-revision/usage.md) · [逐格核对](deck-revision/values.md) · [开发与实测](deck-revision/SUBMISSION.md) |
 | [模板迁移](template-transfer/SKILL.md) | 逐对象去向、版式和表格网格 | [示例](template-transfer/usage.md) |
 
 ## 本地试用

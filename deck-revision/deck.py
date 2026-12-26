@@ -6,6 +6,7 @@ import re
 import math
 import io
 import json
+from functools import lru_cache
 from zipfile import ZipFile
 from collections import Counter
 from copy import deepcopy
@@ -26,7 +27,8 @@ def sha(path):
 
 
 def load(p):
-    return json.loads(Path(p).read_text(encoding="utf-8-sig"))
+    from verify_result import load as strict
+    return strict(Path(p))
 
 
 def save(p,d):
@@ -79,9 +81,19 @@ def info(s):
         except (ValueError,AttributeError):
             pass
         v["chart"]={"type":str(chart.chart_type),"series":[[t.name,list(t.values)] for t in chart.series]}
+        ns="{http://schemas.openxmlformats.org/drawingml/2006/chart}"
+        bars=chart._chartSpace.findall(".//"+ns+"errBars")
+        if bars:
+            v["error_bars"]=[{side:[pt.text for pt in bar.findall(ns+side+"//"+ns+"pt/"+ns+"v")]
+                               for side in ("plus","minus")} for bar in bars]
+            from intervals import hint
+            preview=hint(chart)
+            if preview:
+                v['interval_hint']=dict(error_kind=preview['error_kind'],errors=preview['errors'],
+                                        labels_under=bool(preview['annotation_rows']))
         if chart.plots and hasattr(chart.plots[0],"categories"):
             v["chart"]["categories"]=[str(x.label) for x in chart.plots[0].categories]
-    if s.shape_type==ST.PICTURE:
+    if s.shape_type==ST.PICTURE or s._element.tag==qn("p:pic"):
         v["crop"]=[s.crop_left,s.crop_top,s.crop_right,s.crop_bottom]
         v["image"]=hashlib.sha256(s.image.blob).hexdigest()
     if s.shape_type==ST.GROUP:
@@ -107,6 +119,13 @@ def inventory(path):
 
 
 def extract(path):
+    # A digest, not the path or a frozen page cache, binds the text to this file.
+    path=Path(path).resolve()
+    return list(_parse(path,sha(path)))
+
+
+@lru_cache(maxsize=5)
+def _parse(path,digest):
     if path.suffix.lower()==".pdf":
         try:
             from pypdf import PdfReader
@@ -114,7 +133,13 @@ def extract(path):
             try:
                 import pymupdf as fitz
             except ImportError:
-                import fitz
+                try:
+                    import fitz
+                except ImportError:
+                    import subprocess
+                    out=subprocess.run(["pdftotext","-enc","UTF-8",str(path),"-"],check=True,
+                                       capture_output=True,timeout=45).stdout.decode("utf8")
+                    return out.removesuffix("\f").split("\f")
             with fitz.open(path) as doc:
                 return [page.get_text() for page in doc]
         return [p.extract_text() or "" for p in PdfReader(path).pages]
@@ -122,6 +147,8 @@ def extract(path):
 
 
 def evidence(plan,base):
+    from workorder import sources_allowed
+    approved=sources_allowed(plan,base)
     docs={}
     checks=[]
     pages=plan["pages"]
@@ -132,6 +159,8 @@ def evidence(plan,base):
         ensure(p["claim"].strip() and p["sources"],f"no claim or source on {n}")
         for a in p["sources"]:
             path=base/a["file"]
+            ensure(approved is None or path.resolve() in approved,
+                   "source not bound to research input on slide "+str(n)+": "+path.name)
             if path not in docs:
                 docs[path]=extract(path)
             page=a["page"]
@@ -164,6 +193,12 @@ def region(slide,item):
         s=slot(slide,item["slot"])
         rect=box(s)
         ensure(rect is not None,"unresolved placeholder")
+        if "slot_region" in item:
+            x,y,w,h=item["slot_region"]
+            a,b,c,d=rect
+            ensure(min(w,h)>0 and x>=a-.001 and y>=b-.001 and x+w<=a+c+.001 and y+h<=b+d+.001,
+                   "visual extends outside the real template slot")
+            rect=item["slot_region"]
         s._element.getparent().remove(s._element)
     else:
         rect=item["box"]
@@ -210,7 +245,7 @@ def add(slide,item,base):
                 for j,val in enumerate(row):
                     s.table.cell(i,j).text=str(val)
         elif kind=="chart":
-            mode={"line":XL_CHART_TYPE.LINE_MARKERS,"bar":XL_CHART_TYPE.BAR_CLUSTERED,
+            mode={"interval":XL_CHART_TYPE.LINE_MARKERS,"line":XL_CHART_TYPE.LINE_MARKERS,"bar":XL_CHART_TYPE.BAR_CLUSTERED,
                   "column":XL_CHART_TYPE.COLUMN_CLUSTERED}[item["chart"]]
             s=slide.shapes.add_chart(mode,x,y,w,h,chartdata(item))
             s.chart.has_legend=len(item["series"])>1
@@ -255,6 +290,18 @@ def add(slide,item,base):
             if "unit" in item:
                 s.chart.value_axis.has_title=True
                 s.chart.value_axis.axis_title.text_frame.text=item["unit"]
+            if item.get("x_title"):
+                s.chart.category_axis.has_title=True
+                s.chart.category_axis.axis_title.text_frame.text=item["x_title"]
+            if item["chart"]=="interval":
+                from intervals import create
+                create(s.chart,item)
+            if item["chart"]=="line" and item.get("reading_style"):
+                from story_style import trend
+                trend(s.chart,item)
+            if item.get("reading_style") and item["chart"]!="interval":
+                from chart_style import style as style_chart
+                style_chart(s.chart,item)
         else:
             raise ValueError("unsupported object "+kind)
     if kind=="text" and "slot" in item and "pt" in item:
@@ -285,6 +332,13 @@ def add(slide,item,base):
                     para.font.color.rgb=RGBColor.from_string("FFFFFF" if not i else "173E50")
     if "name" in item:
         s.name=item["name"]
+    if item.get("story_style"):
+        from story_style import style
+        style(s,item)
+    if item.get("journal"):
+        from talk import text_style,table_style
+        if kind=="text" and "roles" in item:text_style(s,item)
+        if kind=="table":table_style(s,item)
     return s
 
 
@@ -307,42 +361,7 @@ def edit(slide,op):
                    "invalid table coordinates")
             ensure(not s.table.cell(*op["cell"]).is_spanned,"cannot edit covered cell")
         tf=s.table.cell(*op["cell"]).text_frame if "cell" in op else s.text_frame
-        old,new=op["old"],op["new"]
-        revision.edit_span(tf.text,op)
-        hit=False
-        for para in tf.paragraphs:
-            if old not in para.text:
-                continue
-            runs=list(para.runs)
-            text="".join(r.text for r in runs)
-            ensure(text==para.text and old in text,"adapt rich fields and line breaks explicitly")
-            start=text.index(old)
-            end=start+len(old)
-            # Write only the changed middle, leaving separate unit and superscript runs intact.
-            replacement=new
-            if len(old)!=len(new):
-                while start<end and replacement and text[start]==replacement[0]:
-                    start+=1
-                    replacement=replacement[1:]
-                while end>start and replacement and text[end-1]==replacement[-1]:
-                    end-=1
-                    replacement=replacement[:-1]
-            pos=0
-            for run in runs:
-                length=len(run.text)
-                if start==end and replacement and (pos<=start<pos+length or start==len(text)==pos+length):
-                    run.text=run.text[:start-pos]+replacement+run.text[start-pos:]
-                    replacement=""
-                elif pos<end and pos+length>start:
-                    if len(old)==len(new):
-                        insert=new[max(0,pos-start):min(len(new),pos+length-start)]
-                    else:
-                        insert=replacement if pos<=start else ""
-                    run.text=run.text[:max(0,start-pos)]+insert+run.text[max(0,end-pos):]
-                pos+=length
-            ensure(para.text==text.replace(old,new),"edit drift")
-            hit=True
-        ensure(hit,"multiline or field edit requires explicit handling")
+        result=revision.replace_text(tf,op)
     return dict(before=before,after=info(s),**result)
 
 
@@ -364,10 +383,15 @@ def transplant(slide,source,mapping,base,zones=()):
                         rel=source.part.rels[val]
                         ensure(not rel.is_external,"resolve external link before transfer")
                         e.set(a,slide.part.relate_to(rel.target_part,rel.reltype))
+            for ph in element.findall(".//"+qn("p:ph")):
+                ph.getparent().remove(ph)
             element.find(".//"+qn("p:cNvPr")).set("id",str(slide.shapes._next_shape_id))
             slide.shapes._spTree.insert_element_before(element,"p:extLst")
             new=slide.shapes[-1]
             new.left,new.top,new.width,new.height=x,y,w,h
+            if "slot" in dest:
+                from story_style import style
+                style(new,dict(dest,story_style="bind"))
             if new.has_table:
                 for sequence,attr,total in [(new.table.columns,"width",w),(new.table.rows,"height",h)]:
                     sizes=[getattr(cell,attr) for cell in sequence]
@@ -377,15 +401,23 @@ def transplant(slide,source,mapping,base,zones=()):
                         val=round(total*sizes[j]/sum(sizes)) if j+1<len(sizes) else remaining
                         setattr(cell,attr,val)
                         remaining-=val
-        elif s.shape_type==ST.PICTURE:
+        elif s.shape_type==ST.PICTURE or s._element.tag==qn("p:pic"):
             ensure(not any([s.crop_left,s.crop_right,s.crop_top,s.crop_bottom,s.rotation]),"inspect source image crop")
-            new=add(slide,dict(dest,kind="image",blob=s.image.blob),base)
+            new=add(slide,dict(dest,kind="image",blob=s.image.blob,story_style="bind"),base)
+            old_meta=s._element.find(".//"+qn("p:cNvPr"))
+            new_meta=new._element.find(".//"+qn("p:cNvPr"))
+            for attr in ("descr","title"):
+                if old_meta.get(attr):new_meta.set(attr,old_meta.get(attr))
         elif s.has_text_frame and (s.shape_type==ST.TEXT_BOX or s.is_placeholder):
             ensure(not any(n.tag in (qn("a:hlinkClick"),qn("a:fld")) for n in s._element.iter()),
                    "preserve fields and links with a dedicated adapter")
             lines=[dict(text=p.text,level=p.level) for p in s.text_frame.paragraphs]
             new=add(slide,dict(dest,kind="text",text=lines),base)
             for oldp,newp in zip(s.text_frame.paragraphs,new.text_frame.paragraphs):
+                if dest.get("keep_type"):
+                    ensure(not any(k in dest for k in ('pt','color','align','bold')),"choose template type or preserve original paragraphs")
+                    newp._p.getparent().replace(newp._p,deepcopy(oldp._p))
+                    continue
                 newp.clear()
                 source_runs=iter(oldp.runs)
                 for child in oldp._p:
@@ -404,7 +436,7 @@ def transplant(slide,source,mapping,base,zones=()):
         else:
             raise ValueError(f"map unsupported object {k} with native adapter")
         old_info,new_info=info(s),info(new)
-        for field in ("chart","image","text","table","scripts"):
+        for field in ("chart","image","text","table","scripts","error_bars","interval_hint"):
             if field in old_info:
                 ensure(old_info[field]==new_info.get(field),"content lost in transfer")
         moved.append(dict(source_id=int(k),target_id=new.shape_id,destination=dest,actual_box=box(new)))
@@ -418,6 +450,30 @@ def fresh(template):
         pres.slides._sldIdLst.remove(x)
     return pres
 
+
+def speaking_time(number,seconds,text,retained=False):
+    """Text heuristic plus one slower reading with a short pointing pause. Never a duration lock."""
+    ensure(type(seconds) in (int,float) and 0<seconds<float('inf'),"give each page a positive speaking budget")
+    ensure(isinstance(text,str),"notes must be a string")
+    words=len(re.findall(r"[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*",text))
+    chars=len(re.findall(r"[\u3400-\u9fff]",text))
+    sec=round(60*(words/135+chars/230),1)
+    pause=round(min(3.,seconds*.10),1)
+    slower=round(sec*1.10+pause,1)
+    return dict(slide=number,budget=seconds,approx_speech_seconds=sec,
+                review_timing=sec>seconds or sec<.55*seconds,
+                example_pause_seconds=pause,slower_with_pause_seconds=slower,
+                limited_room=slower>seconds,retained_notes=bool(retained))
+
+def pace_message(pace):
+    if pace['limited_room']:
+        action=("Keep inherited notes unless authorized. Report the risk and rehearse a shorter delivery."
+                if pace["retained_notes"] else "If tight, trim repeated wording within scope. Allow time to point.")
+        return (f"At 10% longer plus {pace['example_pause_seconds']:g} s to point, "
+                f"allow {pace['slower_with_pause_seconds']:g} s. {action}")
+    if pace['review_timing']:
+        return "Check missing or brief notes, non-Chinese languages and actual speaking pace."
+    return ""
 
 def make(plan_file,out):
     from brief import enforce
@@ -530,6 +586,7 @@ def make(plan_file,out):
             if "notes" not in p:
                 ensure(before["notes"]==slide["notes"],"notes changed")
         if mode=="transfer":
+            issues.extend(revision.overlaps(slide,[],p.get("allow_overlap",[])))
             ensure(slide["notes"]==initial["pages"][i]["notes"],"notes lost")
             ensure(slide["hidden"]==initial["pages"][i]["hidden"],"hidden slide status lost")
             positions={v["id"]:v.get("box") for v in slide["shapes"]}
@@ -560,20 +617,27 @@ def make(plan_file,out):
         reasons=[k["reason"] for k in kept if k.get("object")==v["object"] and
                  k.get("excerpt")==v["excerpt"] and str(k.get("old"))==v["old"]
                  and isinstance(k.get("reason"),str) and k["reason"].strip()]
-        if reasons:
+        if v.get("unchanged_identifier"):
+            v["retained_because"]="Unchanged identifier in original object: "+v["unchanged_identifier"]
+        elif reasons:
             v["retained_because"]=reasons[0]
         else:
             issues.append([v["slide"],v["object"],"check previous value "+v["old"]+" in "+v["excerpt"]])
     issues.extend(workbook_review(saved))
+    from intervals import inspect as interval_report
+    intervals=interval_report(saved,plan)
+    from chart_check import inspect as native_charts
+    charts=native_charts(saved,plan)
+    from observations import review as review_science
+    for i,(page,native) in enumerate(zip(plan["pages"],actual["pages"]),1):
+        issues.extend([i,reason] for reason in review_science(page,native))
+    from workorder import completion
+    missing,scope=completion(plan,base,actual["pages"],edits)
+    issues.extend(missing)
     pacing=[]
     for n,(page,slide) in enumerate(zip(plan["pages"],actual["pages"]),1):
-        notes_text=slide["notes"]
-        words=len(re.findall(r"[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*",notes_text))
-        chars=len(re.findall(r"[\u3400-\u9fff]",notes_text))
-        sec=round(60*(words/135+chars/230),1)
-        pacing.append(dict(slide=n,budget=page["seconds"],approx_speech_seconds=sec,
-                           review_timing=sec>page["seconds"] or sec<.55*page["seconds"]))
-    save(out/"evidence-check.json",dict(statements=tracked,bindings=bindings,figures=plates,pacing=pacing,previous_values=previous,
+        pacing.append(speaking_time(n,page["seconds"],slide["notes"],mode!="build" and "notes" not in page))
+    save(out/"evidence-check.json",dict(scope_check=scope,intervals=intervals,charts=charts,statements=tracked,bindings=bindings,figures=plates,pacing=pacing,previous_values=previous,
             unresolved=[f for f in tracked if f["status"]!="match"],flags=issues,
             scope="Single-plot category references. Check uncertain PDF cells, conditions, units and formula dependencies."))
     save(out/"audit.json",dict(mode=mode,audience=plan["audience"],seconds=plan["seconds"],evidence=anchors,

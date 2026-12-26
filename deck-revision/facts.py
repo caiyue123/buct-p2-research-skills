@@ -33,7 +33,9 @@ def references(page):
         quote=page["sources"][idx]["quote"]
         group=key(row["group"])
         anchor=key(row.get("source_group",row["group"]))
-        require(group and anchor and anchor in key(quote),"missing measurement group in quote")
+        # Extractors disagree about spaces around ±. Never join digits, change a sign or merge words.
+        joined=lambda s:re.sub(r'\s*±\s*','±',s)
+        require(group and anchor and joined(anchor) in joined(key(quote)),"missing measurement group in quote")
         v=dec(row["value"])
         require(v.is_finite() and v in amounts(quote),"missing measurement value in source excerpt")
         unit=unit_key(row["unit"])
@@ -106,6 +108,9 @@ def _readings(page,slide,add):
     for obj,text in [("claim",page["claim"]),*fields(slide)]:
         if obj not in ("notes","claim") and "[" in obj:
             continue
+        if obj=='notes' and '百分之' in text:
+            from spoken_readings import normalize_rates
+            text=normalize_rates(text)
         for sentence in re.split(r"[。；;\n]|\.\s+",text):
             for phrase in re.split(r"，|,(?!\d)",sentence):
                 for hit in re.finditer(r"(?<![a-zA-Z0-9.])("+NUM+r")\s*("+UNIT+r"(?:[/·]"+UNIT+r")*)(?![a-zA-Z0-9/·^])",phrase):
@@ -247,12 +252,19 @@ def evaluate(page,slide,base=None):
             "left minus right",computed=str(delta),unit=a[1],left=op["left"],right=op["right"])
         for where in op.get("show_in",[]):
             text=page["claim"] if where=="claim" else dict(fields(slide))[str(where)]
-            seen={(dec(x),unit_key(u)) for x,u in re.findall(
-                r"(?<![0-9.])("+NUM+r")\s*("+re.escape(a[1])+r")(?![A-Za-z])",text)}
+            if where=='notes' and a[1]=='%':
+                from spoken_readings import normalize_pp
+                text=normalize_pp(text)
+            # Subtracting rates reported in percent gives percentage points, not a relative change.
+            display_unit=(r"(?:个百分点|百分点|percentage\s+points?|p\.?p\.?)" if a[1]=="%" else re.escape(a[1]))
+            hits=list(re.finditer(r"(?<![0-9.])("+NUM+r")\s*("+display_unit+r")(?![A-Za-z])",text,
+                re.I if a[1]=="%" else 0))
+            seen={(dec(m[1]),a[1]) for m in hits}
             if (abs(delta),a[1]) not in seen and (delta,a[1]) not in seen:
                 add(where,"conflict","recheck displayed difference",computed=str(delta),unit=a[1])
             elif not different:
-                _comparison(bound,delta,a[1],where,text,add)
+                for display in sorted({m[2] for m in hits if abs(dec(m[1]))==abs(delta)}):
+                    _comparison(bound,delta,display,where,text,add)
     # Flag the precise passage, not a generic warning on every slide. A human checks direction,
     # scope, uncertainty, negative statements and comparisons against the actual passage.
     for obj,text in [("claim",page["claim"]),*fields(slide)]:

@@ -91,16 +91,25 @@ def citations(page,slide):
         tested.append(dict(object="claim",status="review",reason="verify meaning and scope",excerpt=page["claim"]))
     return tested
 
+def identifier(text,match):
+    """Only tag unambiguous integer references. A value with a unit remains a measurement."""
+    if not re.fullmatch(r'\d+',match[1]):return None
+    prior=text[max(0,match.start()-24):match.start()]
+    token=re.search(r'(?i)(?:\btop[-‐‑–]|\b(?:fig(?:ure)?|tables?|eq(?:uation)?|slide|page)s?\.?\s*|[图表式]\s*)$',prior)
+    if not token or re.match(r'(?:[.%％±×/]\d?|[A-Za-z0-9]|个?百分点|次|倍|毫|岁|人|名|例|组|分钟|秒)',text[match.end():]):return None
+    return token[0]+match[1]
+
 def stale(initial,slides):
     """Search the whole deck for exact old values. Return candidates with context for review."""
     changes=set()
+    changed_ids=set()
     for old,new in zip(initial,slides):
         before={s["id"]:s for s in old["shapes"]}
         for sp in new["shapes"]:
             origin=before.get(sp["id"],{})
             def points(shape):
                 c=shape.get("chart",{})
-                return {(name,group):v for name,values in c.get("series",[])
+                return {(name,group.split('\n')[0] if '±' in group else group):v for name,values in c.get("series",[])
                                        for group,v in zip(c.get("categories",[]),values)}
             left,right=points(origin),points(sp)
             for key in set(left)&set(right):
@@ -109,14 +118,20 @@ def stale(initial,slides):
                     changes.add((dec(x),dec(y),str(key[1]),old["page"],str(key[0])))
         previous=dict(fields(old))
         for key,text in fields(new):
-            a=VAL.findall(previous.get(key,""))
+            prior=previous.get(key,"")
+            a=VAL.findall(prior)
             b=VAL.findall(text)
+            if prior!=text:
+                for m in VAL.finditer(prior):
+                    label=identifier(prior,m)
+                    if label and prior.count(label)>text.count(label):changed_ids.add(label)
             if len(a)==len(b):
                 for x,y in zip(a,b):
                     if dec(x)!=dec(y):
                         changes.add((dec(x),dec(y),"",old["page"],key))
     findings=[]
-    for slide in slides:
+    for original,slide in zip(initial,slides):
+        old_fields=dict(fields(original))
         for sp in slide["shapes"]:
             chart=sp.get("chart",{})
             for name,values in chart.get("series",[]):
@@ -131,9 +146,14 @@ def stale(initial,slides):
                 for old,new,group,source,field in sorted(changes):
                     if dec(m[1])!=old:
                         continue
-                    findings.append(dict(slide=slide["page"],object=key,from_slide=source,field=field,
-                                  group=group,old=str(old),new=str(new),excerpt=text[max(0,m.start()-36):m.end()+36]))
-    return list({(f["slide"],f["object"],dec(f["old"]),dec(f["new"]),f["excerpt"]):f
+                    label=identifier(text,m)
+                    unchanged=label and label not in changed_ids and text.count(label)==old_fields.get(key,"").count(label)
+                    record=dict(slide=slide["page"],object=key,from_slide=source,field=field,
+                                group=group,old=str(old),new=str(new),excerpt=text[max(0,m.start()-36):m.end()+36])
+                    record['offset']=m.start()
+                    if unchanged:record['unchanged_identifier']=label
+                    findings.append(record)
+    return list({(f["slide"],f["object"],dec(f["old"]),dec(f["new"]),f["excerpt"],f.get("offset")):f
                  for f in findings}.values())
 
 def workbook_review(presentation):
