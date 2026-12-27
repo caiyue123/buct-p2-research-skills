@@ -66,7 +66,9 @@ def inspect(plan,folder,base=None,*,write=True,allow_missing=False):
     saved=load(folder/"package-check.json")
     ensure(all(saved.get(k)==v for k,v in verify.items()),"package report is stale")
     pages=extract(pdf) if rendered else [""]*plan["count"]
-    slides=inventory(source)["pages"]
+    native=inventory(source)
+    slides=native["pages"]
+    inventory_cache=native["layouts"]
     ensure(len(slides)==len(pages)==plan["count"],"PDF page count mismatch")
     problems=list(audit["exceptions"])
     if not rendered:
@@ -130,6 +132,12 @@ def inspect(plan,folder,base=None,*,write=True,allow_missing=False):
                     if not all(on_page(t,'point segment') for t in p['point'].splitlines() if norm(t)):
                         problems.append([i,"recheck projected point",p['point']])
         if p.get('study'):mapping[-1]['study']=p['study']
+        if p.get('lineage'):mapping[-1]['grounding']=p['lineage']
+        if p.get('why'):mapping[-1]['connection']=p['why']
+        if p.get('decision'):mapping[-1]['scope']=p['decision']
+        if p.get('lineage'):
+            mapping[-1]['role']=p.get('role')
+            mapping[-1]['layout_name']=next((v['name'] for v in inventory_cache if v['part']==slide['layout']),slide['layout'])
         if plan.get('brief'):
             from rehearsal import entry
             mapping[-1]['talk']=entry(p)

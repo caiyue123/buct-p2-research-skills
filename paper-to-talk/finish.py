@@ -56,6 +56,15 @@ def inspect(plan_file, run,case_file=None):
     audit=load(run/"audit.json")
     checks.update(template_sha256=audit["template_sha256"],template=plan["template"],audience=plan["audience"])
     checks["evidence_sha256"]=sorted({x["sha256"] for x in audit["evidence"]})
+    # A delivery may be installed in a different directory from the authoring script.
+    # Make each locator resolvable against the case, without copying any research material.
+    if case_file:
+        def relative_to_case(name):
+            src=(plan_file.parent/name).resolve()
+            try:return Path(os.path.relpath(src,Path(case_file).resolve().parent)).as_posix()
+            except ValueError:return str(src)
+        checks['source_files']=[dict(locator=loc,case_path=relative_to_case(loc),sha256=h)
+            for loc,h in sorted({(row['locator']['file'],row['sha256']) for row in audit['evidence']})]
     environment(run,checks)
     if case_file:
         report=assess(case_file,checks,run/"presentation.pptx")
@@ -67,7 +76,7 @@ def inspect(plan_file, run,case_file=None):
     # Recomputed from the saved slide, even when the audit predates these checks.
     decisions=[]
     for t in finding["attribution"]:
-        if not (t["test"].startswith("comparison") or t["test"] in
+        if not (t["test"].startswith(("comparison","boundary_")) or t["test"] in
                 ("scope_extension","condition_assignment","direction_across_fields","required_condition")):
             continue
         brief={k:v for k,v in t.items() if k not in ("cases","original","changed")}
@@ -76,12 +85,15 @@ def inspect(plan_file, run,case_file=None):
         decisions.append(brief)
         page.setdefault("claim_review",[]).append(brief)
     checks["claim_review"]=decisions
-    drawn={(r[0],str(r[1]),r[2]) for r in result["exceptions"] if len(r)>=3}
+    drawn={(r[0],str(r[1]),r[2]) for r in result["exceptions"] if len(r)>=3 and isinstance(r[2],str)}
     for c in finding["conflicts"]:
         key=(c["slide"],str(c["object"]),c["test"])
         if key not in drawn:
             result["exceptions"].append([*key,c])
             drawn.add(key)
+    if plan.get('brief',{}).get('revision') and (run/'input.json').is_file():
+        from reproduce import record
+        record(run,plan,result,audit,Path(plan_file).resolve().parent)
     return result
 
 
@@ -118,6 +130,47 @@ def project(data,spec):
     return data
 
 
+def page_names(rows,schema):
+    """Populate clearly equivalent per-slide fields when a case specifies different names.
+    Unknown criteria or scoring fields must not be inferred from the existence of a slide."""
+    if not isinstance(schema,dict) or not isinstance(schema.get('items'),dict):return rows
+    from contract import required
+    items=schema['items'];keys=required(items);rules=fields(items)
+    def aliases(raw,candidates,keys,rules):
+        for k in keys:
+            if k in raw or k not in candidates:continue
+            v=candidates[k]
+            spec=rules.get(k,{})
+            kind=spec.get('type') if isinstance(spec,dict) else spec
+            if v is None:continue
+            if kind=='string' and isinstance(v,int):v=str(v)
+            if kind=='string' and not isinstance(v,str):continue
+            raw[k]=v
+    for row in rows:
+        refs=row['sources'];spoken=row.get('talk',{})
+        nums=sorted({r['page'] for r in refs})
+        idx=row['slide'];heading=row.get('slide_title',row['claim'])
+        loc=spoken.get('credit')
+        ev=spoken.get('evidence',{})
+        names=dict(title=heading,heading=heading,slide_title=heading,slide_number=idx,slide_no=idx,page=idx,page_number=idx,page_no=idx,
+                   main_claim=row['claim'],key_claim=row['claim'],slide_claim=row['claim'],takeaway=row['claim'],
+                   source_page=nums[0] if len(nums)==1 else None,source_pages=nums,physical_pages=nums,
+                   source_locator=loc,citation=loc,reference=loc,short_source=loc,evidence=refs,references=refs,
+                   source_refs=refs,source_locations=refs,notes_location=f'PowerPoint notes, slide {idx}',
+                   speaker_notes=row['notes'],main_speech=spoken.get('cue'),qa=spoken.get('qa'),
+                   template_layout=row.get('layout_name',row['layout']),slide_layout=row['layout'],
+                   duration_seconds=row['seconds'],estimated_seconds=row['seconds'],speaking_seconds=row['seconds'],
+                   main_seconds=row['seconds'],time_seconds=row['seconds'],figure_id=ev.get('figure'))
+        aliases(row,names,keys,rules)
+        for key in ('sources','source_refs','evidence','references','source_locations'):
+            rule=rules.get(key)
+            if not isinstance(rule,dict) or not isinstance(rule.get('items'),dict):continue
+            for ref in row.get(key,[]):
+                aliases(ref,dict(physical_page=ref['page'],page_number=ref['page'],pdf_page=ref['page'],
+                                 source_page=ref['page'],excerpt=ref['quote'],source_quote=ref['quote'],
+                                 path=ref['file'],source_file=ref['file']),required(rule['items']),fields(rule['items']))
+    return rows
+
 def status_for(rule,done):
     labels=("complete","completed","success","ok","locally_reviewed","done","ready") if done else ("partial","incomplete","draft","pending")
     if isinstance(rule,dict):
@@ -132,7 +185,10 @@ def prepare(result,spec,review,extra):
         if review:
             ensure(review.get(name) and review[name]==checks[name],"missing or stale review digest: "+name)
     reasons=[]
+    if review.get('visual') is not True and any('printed_labels' in r for page in result.get('content_map',[]) for r in page.get('sources',[])):
+        reasons.append('manual figure transcription needs visual review against the actual print and table')
     for name in ("visual","science","notes"):
+        if name=='visual' and review.get('method')=='text-and-geometry' and review.get('geometry') is True:continue
         if review.get(name) is not True:reasons.append("pending "+name+" review")
     text=review.get("disposition","")
     if not isinstance(text,str) or not text.strip():reasons.append("record review disposition")
@@ -140,7 +196,7 @@ def prepare(result,spec,review,extra):
     if checks.get("renderer") in ("",None,"unverified"):reasons.append("missing renderer")
     reasons.extend(review.get("blockers",[]))
     result["exceptions"].extend([[s] for s in reasons])
-    checks["manual_visual_review"]="reviewed" if review.get("visual") is True else "pending"
+    checks["manual_visual_review"]="reviewed" if review.get("visual") is True else ("text_and_geometry_only" if review.get("geometry") else "pending")
     checks["review_record"]=review
     checks["uncertainties"]=review.get("uncertainties",[])
     done=not result["exceptions"] and checks["export_pair_verified"]
@@ -152,12 +208,44 @@ def prepare(result,spec,review,extra):
             if isinstance(rule,dict):result[key]=rule.get("const",rule.get("value",result[key]))
     if "uncertainties" in f or "uncertainties" in checks.get("ticket",{}).get("required",[]):
         result["uncertainties"]=checks["uncertainties"]
+    # Supply the same real records under explicitly requested names when the contract uses them.
+    from contract import required
+    rows=result['content_map']
+    additions=dict(changes=[p['changes'] for p in rows],change_log=[p['changes'] for p in rows],
+                   sources=[dict(slide=p['slide'],sources=p['sources']) for p in rows],
+                   speaker_notes=[p.get('notes','') for p in rows],duration_seconds=checks['duration_seconds'],
+                   slide_count=len(rows),audience=checks.get('audience'),page_map=rows,
+                   uncertainty=checks['uncertainties'],limitations=checks['uncertainties'])
+    for k in required(spec):
+        if k in result or k in extra or k not in additions:continue
+        val=additions[k]
+        hint=f.get(k,{})
+        kind=hint.get('type') if isinstance(hint,dict) else hint
+        if kind in ('string','text') and isinstance(val,list):
+            val='\n'.join(str(s) for s in val) if all(isinstance(s,str) for s in val) else json.dumps(val,ensure_ascii=False)
+        if val is not None and kind!='path':result[k]=val
     ensure(not set(extra).intersection(set(result)|{"export_artifact"}),"extra cannot replace generated fields")
     for key,val in extra.items():
         if isinstance(val,dict) and set(val)=={"$field"}:
             val=result[val["$field"]]
         result[key]=val
+    page_names(result['content_map'],f.get('content_map'))
     delivered=project(result,spec)
+    # These hashes are only a transit check on retained fields, never a claim of scientific correctness.
+    check_rule=fields(f.get('compliance_checks',{}))
+    cc=delivered.get('compliance_checks')
+    rule=f.get('compliance_checks',{})
+    # A closed page schema can omit source lines. Do not emit unusable reconstruction links.
+    if isinstance(cc,dict) and 'reproduction' in cc:
+        rows=delivered.get('content_map') or []
+        if (not rows or not all(isinstance(m,dict) and m.get('sources') and
+            all(isinstance(r,dict) and {'page','quote'}<=set(r) for r in m['sources']) for m in rows) or
+            not {'template_sha256','evidence_sha256'}<=set(cc)):
+            if 'reproduction' not in check_rule:cc.pop('reproduction')
+    if done and isinstance(delivered.get('content_map'),list) and isinstance(cc,dict) and (
+        not isinstance(rule,dict) or rule.get('additionalProperties') is not False or 'page_records' in check_rule):
+        from verify_result import records
+        cc['page_records']=records(delivered['content_map'])
     if not done and not ("status" in delivered and "exceptions" in delivered and
                           "editable_source" in delivered and "pptx_sha256" in delivered.get("compliance_checks",{})):
         # A closed schema may have no representation for a recoverable draft.
@@ -174,7 +262,8 @@ def safe(name,suffix):
     return p
 
 
-def deliver(plan,run,case_file,out,review=None,extra=None):
+def deliver(plan,run,case_file,out,review=None,extra=None,*,previous=None):
+    out=Path(os.path.abspath(out))
     case=load(case_file)
     ensure(load(plan)["case_id"]==case["case_id"],"plan/case mismatch")
     result=inspect(plan,run,case_file)
@@ -213,10 +302,15 @@ def deliver(plan,run,case_file,out,review=None,extra=None):
             old=load(out/"result.json")
             same=all((out/p).is_file() and sha(out/p)==sha(stage/p) for p in paths)
             if same:return dict(response,unchanged=True)
+            owned=bool(previous and old.get("case_id")==case["case_id"] and
+                       previous.get("path")==str(out.resolve()) and
+                       previous.get("files")=={p.relative_to(out).as_posix():sha(p) for p in out.rglob("*")
+                          if p.is_file() and not p.is_relative_to(stage) and not p.is_symlink()})
             ensure(old.get("case_id")==case["case_id"] and str(old.get("status")).lower() in ("partial","incomplete","draft","pending")
-                   and done,"existing delivery protected, use a fresh output directory")
+                   and (done or owned),"existing delivery protected, use a fresh output directory")
             ensure(old.get("editable_source")==result["editable_source"] and (out/files[0][1]).is_file()
-                   and sha(out/files[0][1])==files[0][2],"different source protected, use a fresh output directory")
+                   and (owned or sha(out/files[0][1])==files[0][2]),"different source protected, use a fresh output directory")
+            if owned and old.get("export_artifact"):ensure(old.get("export_artifact")==result.get("export_artifact"),"keep previous complete set while render is unavailable")
             for src,p,h in files:
                 if p in targets:
                     key="pptx_sha256" if src.endswith(".pptx") else "pdf_sha256"

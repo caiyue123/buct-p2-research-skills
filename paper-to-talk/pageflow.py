@@ -23,7 +23,7 @@ def clear(rect,zones):
 @lru_cache(maxsize=2048)
 def measure(s):
     def advance(c):
-        if unicodedata.east_asian_width(c) in 'WF':return 1
+        if unicodedata.east_asian_width(c) in 'WF' or c in '“”‘’…—':return 1
         if c in 'il.,:!|/()[] ':return .33
         if c in 'WMwm':return .91
         if c.isdigit():return .59
@@ -72,7 +72,7 @@ def mixed_width(s):
     """Allow for CJK/Western spacing and wider digits when the renderer substitutes fonts."""
     if not (re.search(r'[\u3400-\u9fff]',s) and re.search(r'[0-9A-Za-z]',s)):return 0
     def em(c):
-        if unicodedata.east_asian_width(c) in 'WF':return 1
+        if unicodedata.east_asian_width(c) in 'WF' or c in '“”‘’…—':return 1
         if c.isspace() or c in '.,:':return .39
         if c.isdigit():return .71
         return max(measure(c),.75 if c.isupper() else .63)

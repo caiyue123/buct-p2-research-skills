@@ -9,7 +9,10 @@ def images(pdf):
     try:
         import pypdfium2 as pdfium
     except ImportError:
-        if not shutil.which('pdftoppm'):raise ValueError('use a real PDF viewer to check title colors')
+        if not shutil.which('pdftoppm'):
+            from slide_guard import local_pages
+            yield from local_pages(pdf,980)
+            return
         with tempfile.TemporaryDirectory() as tmp:
             out=Path(tmp)
             subprocess.run(['pdftoppm','-scale-to','980','-png',str(pdf),str(out/'p')],check=True,capture_output=True,timeout=140)
@@ -80,4 +83,3 @@ def image_scale(obj):
     scale=72*min(w/a,h/b)
     return dict(scale=round(scale,3),illustrative_pt=round(8*scale,1),
                 actual_inches=[round(v*scale/72,2) for v in [a,b]])
-

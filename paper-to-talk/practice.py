@@ -17,16 +17,113 @@ def previews(folder,total):
                 try:yield bmp.to_pil().convert('RGB')
                 finally:bmp.close();page.close()
     else:
-        ensure(shutil.which('pdftoppm'),'install Poppler or pypdfium2 locally')
+        if not shutil.which('pdftoppm'):
+            from slide_guard import local_pages
+            seen=0
+            for seen,image in enumerate(local_pages(pdf,1650),1):
+                ensure(seen<=total,'review page count')
+                yield image
+            ensure(seen==total,'review page count')
+            return
         for i in range(1,total+1):
             data=subprocess.run(['pdftoppm','-f',str(i),'-l',str(i),'-scale-to','1650','-singlefile','-png',str(pdf)],
                                 stdout=subprocess.PIPE,check=True,timeout=50).stdout
             with Image.open(io.BytesIO(data)) as pic:yield pic.convert('RGB')
 
-def build(folder,dst):
+def source_pictures(rules,paper,desk=Path('desk')):
+    """Optional, only on request. Use the actual PDF and slide clips. No external images or full pages."""
+    from slide_guard import figure
+    paper=Path(paper).resolve()
+    revision=rules['brief'].get('revision') or {}
+    digest=revision.get('source')
+    ensure(paper.suffix.lower()=='.pdf' and paper.is_file() and digest and sha(paper)==digest,
+           '--figures needs the PDF used to build this run. Keep the original file.')
+    indexed=None;images={};size=0;links=[]
+    for pg in rules['pages']:
+        charts={}
+        manual=[r for r in pg['sources'] if 'printed_labels' in r]
+        if manual:
+            from podium import check_printed,bind_rows
+            tables=[o for o in pg['items'] if o.get('kind')=='table']
+            photos=[o for o in pg['items'] if o.get('kind')=='paper_figure']
+            ensure(len(tables)==len(photos)==1 and not check_printed(manual,photos,None)
+                   and all(x['printed_labels']['paper_sha256']==digest for x in manual)
+                   and not bind_rows(tables[0]['rows'],pg['sources'])['issues'],
+                   'recheck printed labels against the original image and table')
+        for ref in pg['sources']:
+            for record in ref.get('graph_estimates',{}).values():
+                ensure(record['paper_sha256']==digest,'estimate and original PDF disagree')
+                addr=record['address']
+                if indexed is None:
+                    ensure((desk/'figures.json').is_file(),'estimated readings need the matching desk/figures.json')
+                    index=load(desk/'figures.json')
+                    ensure(index['paper_sha256']==digest,'desk indexes another paper')
+                    indexed=index['items']
+                hint=indexed.get(addr)
+                ensure(hint and hint.get('page')==record['page'] and hint['caption'].strip()==record['caption'].strip(),
+                       'check the original figure caption and use the same figure index as in this run')
+                chart=charts.setdefault(addr,dict(page=hint['page'],label=hint['figure_id'],series={},item=dict(
+                      hint,condition=hint['caption'],retain=[],visual_labels='Check plotted series, units and both axes')))
+                chart['series'].setdefault(record['header'],[]).append([record['row'],record['value']])
+        for i,item in enumerate(pg['items']):
+            if item.get('kind')!='paper_figure':continue
+            addr=item.get('caption_address') or ('box'+str(i))
+            f=dict(item=item,page=item['page'],label=item['figure_id'],series={})
+            if item.get('reading'):f['reading']=item['reading']
+            if manual:
+                f['transcribed']=tables[0]['rows']
+            if addr in charts:
+                old=charts[addr]
+                if old['series']:
+                    ensure(old['page']==item['page'],'figure location changed')
+                    # Keep the context crop used for checking readings even if only one panel is on screen.
+                    continue
+                addr+='-'+str(i)
+            charts[addr]=f
+        for addr,chart in charts.items():
+            item=chart.pop('item')
+            ident=str(chart['page'])+'|'+' '.join(map(str,item['clip_pt']))
+            if ident not in images:
+                x,y,w,h=item['clip_pt']
+                ensure(0<w<=1600 and 0<h<=1600 and w*h<=1400000,'choose a smaller source crop')
+                raw=figure(dict(item,file=paper.name),paper.parent)
+                size+=len(raw)
+                ensure(size<=42_000_000,'large rehearsal. Omit --figures and review the source separately.')
+                images[ident]='data:image/png;base64,'+base64.b64encode(raw).decode('ascii')
+            chart['key']=ident
+        links.append(list(charts.values()))
+    ensure(sha(paper)==digest,'original changed while extracting figures')
+    return images,links
+
+def computations(page,lang):
+    """Display recorded arithmetic without attributing it to the paper."""
+    result=[]
+    for x in (page.get('lineage')or {}).get('derived',[]):
+        if x.get('kind')=='speaker arithmetic':
+            part=[x['formula'],x['explanation']]
+        elif 'left'in x and 'right'in x:
+            a,why,first,_=x['left']
+            b,_,other,_=x['right']
+            unit=x.get('unit') or ''
+            if unit=='pp':unit='percentage points' if lang=='en' else '个百分点'
+            if unit=='per mille points':unit='per mille points' if lang=='en' else '个千分点'
+            if a.endswith(('%','‰'))and b.endswith(('%','‰')) and unit not in ('个千分点','个百分点','percentage points','per mille points'):
+                continue
+            def num(t):
+                mark='%' if x.get('unit')=='pp' else '‰' if x.get('unit')=='per mille points' else ''
+                t+=mark if mark and not t.endswith(('%','‰')) else ''
+                return '('+t+')'if t.startswith(('−','-','+')) else t
+            part=[num(a)+' − '+num(b)+' = '+x['value']+' '+unit,why+'   ·   '+first+' − '+other]
+        else:continue
+        if part not in result:result.append(part)
+    return result
+
+
+def build(folder,dst,paper=None,desk=Path("desk")):
     from flow import paths
     from proof import inspect
     from rehearsal import rehearsal
+    from table_voice import check_rate_links,excerpt_marks
     plan,folder,_=paths(folder)
     rules=load(plan)
     report=inspect(rules,folder,plan.parent,write=False)
@@ -34,28 +131,33 @@ def build(folder,dst):
     ensure(not report['exceptions'],'review export issues before rehearsal')
     rows=rehearsal(rules['pages'],rules['brief'])['pages']
     lang=rules['brief'].get('lang','zh')
+    images,charts=source_pictures(rules,paper,desk) if paper else ({},[[]for _ in rows])
     slides=[]
     for row,pic in zip(rows,previews(folder,len(rows))):
         stream=io.BytesIO()
         pic.save(stream,format='JPEG',quality=94,subsampling=0,optimize=True)
         url='data:image/jpeg;base64,'+base64.b64encode(stream.getvalue()).decode('ascii')
         r={k:row[k] for k in ('claim','cue','seconds','start_s','qa','credit')}
-        anchors=rules['pages'][row['slide']-1]['sources']
+        pg=rules['pages'][row['slide']-1]
+        anchors=pg['sources']
+        rates=(pg.get('lineage')or {}).get('rate_matches',[])
+        check_rate_links(rates,anchors)
         main=row['evidence']['source_indices']
         order=list(dict.fromkeys(main+list(range(1,len(anchors)+1))))
         refs=[]
         for j in order:
             a=anchors[j-1]
             # Only brief excerpts on the local speaker screen. Do not embed whole papers.
-            q=a['quote'].strip()
+            q=a['quote']
             place=a.get('original_locator') or ''
             if a.get('lines'):
                 u,v=a['lines']
                 place=f"{a['page']}.{u}"+(f'-{v}' if u!=v else '')
-            refs.append(dict(loc=place or str(a['page']),key=j in main,quote=q[:300]+('…' if len(q)>300 else '')))
-        slides.append(dict(r,src=url,refs=refs))
+            shown,marks=excerpt_marks(rates,j,q)
+            refs.append(dict(loc=place or str(a['page']),key=j in main,quote=shown,marks=marks))
+        slides.append(dict(r,src=url,refs=refs,charts=charts[row['slide']-1],math=computations(pg,lang),scope=pg.get('decision') or ''))
     ensure(len(slides)==len(rows)>0,'check slides')
-    data=json.dumps(dict(slides=slides,lang=lang),ensure_ascii=False,separators=(',',':')).replace('<','\\u003c').replace('>','\\u003e').replace('&','\\u0026')
+    data=json.dumps(dict(slides=slides,lang=lang,images=images),ensure_ascii=False,separators=(',',':')).replace('<','\\u003c').replace('>','\\u003e').replace('&','\\u0026')
     content=VIEW.replace('___LANG___','en' if lang=='en' else 'zh-CN').replace('___DATA___',data)
     with dst.open('x',encoding='utf-8') as f:f.write(content)
     print(dst,len(rows),'slides','from',sha(folder/'presentation.pdf'))
@@ -81,10 +183,32 @@ button:hover:not(:disabled),button:focus-visible{background:#dce8e4}button:disab
 #paper{background:#fff;overflow:hidden;border:1px solid var(--rule)}
 #source{font-size:14px;color:var(--tone);margin:12px 1px;min-height:18px}
 #study{display:flex;flex-wrap:wrap;align-items:center;gap:12px}#study button{padding:5px 11px;font-size:14px}
-#evidence{max-width:min(860px,94vw);max-height:88vh;cursor:auto;color:var(--ink);padding:24px clamp(16px,3vw,40px);border-radius:8px;overscroll-behavior:contain}
+#evidence{width:min(910px,94vw);max-width:min(910px,94vw);max-height:88vh;cursor:auto;color:var(--ink);padding:0;border-radius:8px;overflow:hidden}
+#evidence[open]{display:flex;flex-direction:column}
+#readerTop{display:flex;align-items:center;gap:10px 16px;flex-wrap:wrap;padding:14px clamp(16px,3vw,40px);border-bottom:1px solid var(--rule)}
+#readerTop #dismiss{margin-left:auto;flex:none;padding:6px 12px}#readerTop select{max-width:100%;min-width:0;font:inherit;font-size:15px;padding:6px 10px;color:var(--accent);background:white;border:1px solid #8aa49c;border-radius:5px}
+#sourceView{min-height:0;overflow:auto;padding:12px clamp(16px,3vw,40px) 22px;overscroll-behavior:contain}
+@media(max-width:650px){#readerTop{padding-block:10px}#rateJump{order:3;flex-basis:100%}}
 #evidence p{white-space:pre-wrap;overflow-wrap:anywhere;margin:5px 0 18px}
-#evidence h2{font-size:21px;margin:0 0 10px}#evidence h3{font-size:14px;margin:0;color:var(--tone)}
-#evidence .key{color:var(--accent)}#evidence button{float:right;margin:0 0 10px 15px}#explain{font-size:14px;color:var(--tone)}
+#evidence h2{font-size:19px;margin:0;min-width:0;flex:1;line-height:1.3;overflow-wrap:anywhere}#evidence h3{font-size:14px;margin:0;color:var(--tone)}
+#refs mark{background:#ffe5a8;color:#3e2a00;border-radius:2px}#evidence .key{color:var(--accent)}#refs mark.selected{background:#075e57;color:white;outline:2px solid #075e57}#refs .unclear{font-size:14px;color:#803d00}
+#refs h4{font-size:16px;border-top:1px solid var(--rule);margin:17px 0 8px;padding-top:12px;color:var(--accent)}
+#refs figure{display:grid;grid-template-columns:minmax(0,1fr);gap:5px;align-items:start;margin:8px 0 20px}
+#refs figcaption{display:flex;gap:8px 16px;align-items:baseline;flex-wrap:wrap;overflow-wrap:anywhere}
+#refs figcaption span{font-size:15px;color:var(--tone)}#refs .eq{font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+#refs .values{flex:1 0 100%;min-width:0;max-width:100%;overflow-x:auto}
+#refs table{border-collapse:collapse;width:100%;font-size:15px;font-variant-numeric:tabular-nums}
+#refs th,#refs td{padding:4px 8px;border-bottom:1px solid var(--rule);text-align:right;white-space:nowrap}
+#refs th:first-child{text-align:left}#refs tr:first-child th{color:var(--accent);background:var(--paper,#f5f8f7)}
+@media(max-width:510px){#refs th,#refs td{padding:4px}#refs table{font-size:14px}}
+#refs .crop{display:block;width:100%;max-width:100%;border-radius:0;background:white;padding:5px 0;cursor:zoom-in;border-color:var(--rule)}
+#refs .crop img{height:auto;max-width:100%;max-height:52vh;object-fit:contain}#refs .crop:hover{border-color:var(--accent)}
+#refs strong{overflow-wrap:anywhere}#zoom #big{object-fit:contain;max-height:94vh}
+#zoom.actual{overflow:auto;overscroll-behavior:contain;max-width:96vw;max-height:93vh;background:white}
+#zoom.actual #big{max-width:none;max-height:none;width:auto;height:auto;margin:0 auto}
+#zoomhead{display:none}#zoom.actual #zoomhead{display:flex;gap:15px;align-items:center;justify-content:space-between;position:sticky;top:0;left:0;background:white;border-bottom:1px solid var(--rule);padding:8px 14px;color:var(--ink);font-size:14px}
+#hidecrop{padding:4px 10px;white-space:nowrap}
+#explain{font-size:14px;color:var(--tone)}
 [hidden]{display:none!important}article{min-width:0;overflow-wrap:anywhere}section{min-width:0}
 h1{text-wrap:balance;line-break:strict;font-size:clamp(21px,1.95vw,33px);line-height:1.42;margin:0 0 14px}
 #cue{font:clamp(18px,1.43vw,24px)/1.85 "Microsoft YaHei","PingFang SC",sans-serif;white-space:pre-line;margin:8px 0 21px}
@@ -123,13 +247,13 @@ dialog{padding:0;border:0;max-width:98vw;max-height:96vh;cursor:zoom-out}dialog:
 <article><span id="kind"></span><h1 id="heading"></h1><p id="cue"></p>
 <section id="quiz"><p id="ask"></p><button id="reveal" aria-expanded="false"></button><p id="answer" hidden></p></section><p id="upcoming"></p></article></div>
 <nav><button id="prev"></button><div id="dots"></div><button id="next"></button></nav>
-<footer id="help"></footer></main><dialog id="zoom"><img id="big"></dialog>
-<dialog id="evidence" aria-labelledby="refhead"><button id="dismiss"></button><h2 id="refhead"></h2><p id="explain"></p><div id="refs"></div></dialog>
+<footer id="help"></footer></main><dialog id="zoom"><div id="zoomhead"><strong id="zname"></strong><button id="hidecrop"></button></div><img id="big"></dialog>
+<dialog id="evidence" aria-labelledby="refhead"><div id="readerTop"><h2 id="refhead"></h2><select id="rateJump" hidden></select><button id="dismiss" autofocus></button></div><div id="sourceView" tabindex="0"><p id="explain"></p><div id="refs"></div></div></dialog>
 <dialog id="review" aria-labelledby="report"><div class="tools"><strong id="report"></strong><button id="dismissReport"></button></div><p id="summary"></p><p id="explainTime"></p><div class="tools"><button id="saveRun"></button><button id="printRun"></button></div><div id="timeline"></div></dialog>
 <div id="handout"></div>
 <script id="payload" type="application/json">___DATA___</script><script>
 'use strict';
-const $=id=>document.getElementById(id),{slides,lang}=JSON.parse($('payload').textContent),
+const $=id=>document.getElementById(id),{slides,lang,images}=JSON.parse($('payload').textContent),
 tr=(a,b)=>lang=='en'?b:a,put=(id,s)=>$(id).textContent=s,time=t=>[Math.floor(t/60),Math.floor(t%60)].map(v=>String(v).padStart(2,'0')).join(':');
 const end=slides.reduce((a,b)=>a+b.seconds,0);
 let idx=0,carried=0,started=null,origin=null,pool=[];
@@ -137,7 +261,7 @@ const questions=slides.map((p,i)=>p.qa?i:-1).filter(i=>i>=0);
 $('draw').hidden=!questions.length;
 put('check',tr('核对原文  E','See evidence  E'));put('dismiss',tr('返回','Close'));
 put('draw',tr('抽题练习  D','Practice Q&A  D'));put('back',tr('回到报告','End practice'));
-put('explain',tr('先看主要依据，再查上下文。位置按源文件物理页和制稿时提取的行号标注。摘录超过 300 字符会截短，列序、图例与单位请回到原页核实。','Key sources first. Locations refer to the source page and original scan lines. Excerpts stop at 300 characters. Confirm columns, legends and units on the original page.'));
+put('explain',tr('位置按源文件物理页和制稿时提取的行号标注。长摘录保留开头和部分读数附近的原句。请回原页核实列序、图例与单位。','Locations refer to the source page and original scan lines. Long quotations are shortened to the opening and selected readings. Confirm columns, legends and units on the original page.'));
 const perSlide=slides.map(()=>0);
 function checkpoint(){
  if(started===null)return;
@@ -190,14 +314,77 @@ window.addEventListener('beforeprint',collect);
 function cite(){
  if(started!==null)toggle();
  const s=slides[idx];put('refhead',s.credit||s.claim);
- const area=$('refs');area.replaceChildren();
+ const area=$('refs'),picker=$('rateJump'),anchors=[];
+ area.replaceChildren();picker.replaceChildren();
+ const prompt=tr('按读数查原句','Find matching readings');
+ picker.setAttribute('aria-label',prompt);
+ addTo(picker,'option',prompt).value='';
+ if(s.scope){
+  addTo(area,'h4',tr('解读范围','Scope of the reading'));
+  addTo(area,'p',s.scope)
+ }
+ if(s.charts.length){
+  addTo(area,'h4',tr('论文原图局部　点击可放大','Source crops   ·   Click to enlarge'));
+  s.charts.forEach(f=>{
+   const frame=addTo(area,'figure',''),tag=addTo(frame,'figcaption','');
+   const title=f.label+tr('　原文第 ','   p. ')+f.page+tr(' 页','');
+   addTo(tag,'strong',title);
+   if(f.reading)addTo(tag,'span',f.reading);
+   if(f.transcribed){
+    addTo(tag,'span',tr('据图人工转录，请逐行核对原图','Manual transcription. Check each row against the figure.'));
+    const rail=addTo(tag,'div','');rail.className='values';
+    const table=addTo(rail,'table','');
+    table.setAttribute('aria-label',title+' '+tr('逐行核对','Check rows'));
+    f.transcribed.forEach((cells,row)=>{
+     const tr=addTo(table,'tr','');
+     cells.forEach((v,col)=>{
+      const cell=addTo(tr,row&&col?'td':'th',v);
+      if(!row||!col)cell.scope=row?'row':'col';
+     });
+    });
+   }
+   for(const [label,items] of Object.entries(f.series)){
+    addTo(tag,'span',label+'  '+items.map(t=>t.join(' ')).join('   ·   '))
+   }
+   const button=addTo(frame,'button','');button.className='crop';
+   const im=addTo(button,'img','');im.alt=title;im.src=images[f.key];
+   button.onclick=()=>{
+    const z=$('zoom');z.classList.add('actual');
+    put('zname',title+tr('　可滚动查看','   ·   Scroll to inspect'));put('hidecrop',tr('返回','Back'));
+    $('big').src=im.src;$('big').alt=title;z.showModal();z.scrollTo(0,0)
+   }
+  })
+ }
+ if(s.math.length){
+  addTo(area,'h4',tr('讲者复算','Presenter calculations'));
+  for(const [rel,reason] of s.math){
+   addTo(area,'strong',rel).className='eq';addTo(area,'p',reason)
+  }
+ }
+ if(s.math.length||s.charts.length||s.scope)addTo(area,'h4',tr('原文摘录','Source excerpts'));
+ if(s.refs.some(r=>r.marks.length))addTo(area,'p',tr('底色标出与本页读数和单位相同的片段。请核实组别、分母和条件。','Matching values and units are highlighted. Check the group, denominator and conditions.'));
  s.refs.forEach(r=>{
   const label=document.createElement('h3'),text=document.createElement('p');
   label.textContent=(r.key?tr('主要依据　','Key evidence  '):tr('上下文　','Context  '))+r.loc;
   if(r.key)label.className='key';
-  text.textContent=r.quote;area.append(label,text)
+  if(!r.marks.length)text.textContent=r.quote;
+  else for(const [raw,hit,value,unit] of r.marks){
+   text.append(document.createTextNode(raw));if(!hit)continue;
+   const suffix=unit==='%'?'%':tr(' 个百分点',' pp');
+   addTo(picker,'option',value+suffix+'   ·   '+r.loc).value=String(anchors.length);
+   anchors.push(addTo(text,'mark',hit))
+  }
+  area.append(label,text);
+  if(r.quote.includes('\uFFFD'))addTo(area,'p',tr('文字层有未识别的字符，请核对原页符号。','The text layer has unreadable characters. Check the original glyphs.')).className='unclear'
  });
- $('evidence').showModal();$('evidence').scrollTop=0;
+ picker.hidden=!anchors.length;
+ picker.onchange=()=>{
+  for(const mark of anchors)mark.classList.remove('selected');
+  if(!picker.value){$('sourceView').scrollTop=0;return}
+  const mark=anchors[Number(picker.value)];mark.classList.add('selected');
+  mark.scrollIntoView({block:'center',inline:'nearest'})
+ };
+ $('evidence').showModal();$('sourceView').scrollTop=0;
 }
 $('dismiss').onclick=()=>$('evidence').close();$('check').onclick=cite;
 function draw(){
@@ -243,7 +430,11 @@ function show(i,drill=false){
 slides.forEach((s,i)=>{const b=document.createElement('button');b.textContent=i+1;b.title=s.claim;b.onclick=()=>show(i);$('dots').append(b)});
 $('go').onclick=toggle;$('reset').onclick=()=>{perSlide.fill(0);carried=0;started=null;tick()};
 $('prev').onclick=()=>show(idx-1);$('next').onclick=()=>show(idx+1);$('reveal').onclick=()=>reveal($('answer').hidden);
-$('pic').onclick=()=>{$('big').src=slides[idx].src;$('big').alt=slides[idx].claim;$('zoom').showModal()};
+$('pic').onclick=()=>{
+ const z=$('zoom');z.classList.toggle('actual',window.innerWidth<960);
+ put('zname',$('num').textContent+tr('　可滚动查看','   ·   Scroll to inspect'));put('hidecrop',tr('返回','Back'));
+ $('big').src=slides[idx].src;$('big').alt=slides[idx].claim;z.showModal();z.scrollTo(0,0)
+};
 $('zoom').onclick=()=>$('zoom').close();
 document.addEventListener('keydown',e=>{
  if(e.altKey||e.ctrlKey||e.metaKey||$('zoom').open)return;
@@ -262,6 +453,7 @@ if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('run',type=Path)
     p.add_argument('--out',type=Path)
+    p.add_argument('--figures',type=Path,metavar='PAPER.pdf',help='add referenced PDF regions to the local rehearsal')
+    p.add_argument('--desk',type=Path,default=Path('desk'))
     a=p.parse_args()
-    build(a.run,a.out or a.run/'practice.html')
-
+    build(a.run,a.out or a.run/'practice.html',a.figures,a.desk)

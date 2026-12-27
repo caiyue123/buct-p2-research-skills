@@ -23,7 +23,10 @@ from evidence import inspect_page,errata,figure_review,workbook_review
 
 
 def sha(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    h=hashlib.sha256()
+    with Path(path).open('rb') as src:
+        for b in iter(lambda:src.read(1024*1024),b''):h.update(b)
+    return h.hexdigest()
 
 
 def load(p):
@@ -149,14 +152,15 @@ def extract(path):
     return pages
 
 
-_FIGURE=re.compile(r"(?:(?<![a-z0-9_])fig(?:ure)?\.?|图)\s*(s?\d+(?:\.\d+)*)"
+from originals import SERIES,series
+_FIGURE=re.compile(SERIES+r"(?:(?<![a-z0-9_])fig(?:ure)?\.?|图)\s*(s?\d+(?:\.\d+)*)"
                    r"(?:\s*\(\s*([a-z])\s*\)|([a-z]))?(?![a-z0-9_]|\.\d|\s*\(\s*[a-z]\s*\))")
 
 
 def visible_figure(item,shapes):
     """A visible figure identifier is a locator, never proof that the crop is correct."""
     def clean(s):return unicodedata.normalize("NFKC",s).strip().casefold()
-    def parts(m):return m[1],m[2] or m[3]
+    def parts(m):return series(m[0])+m[1],m[2] or m[3]
     label=clean(item["figure_id"])
     if item.get('equation_number'):
         num=re.escape(clean(item['equation_number']))
@@ -175,8 +179,13 @@ def visible_figure(item,shapes):
     if m:panels.add(m[1])
     if len(panels)>1:return False
     wanted=(number,next(iter(panels),None))
-    return any(parts(m)==wanted for s in shapes
-               for m in _FIGURE.finditer(clean(s.get("text",""))))
+    if any(parts(m)==wanted for s in shapes
+           for m in _FIGURE.finditer(clean(s.get("text","")))):return True
+    if not panels and number.isdigit():
+        from manuscript import credited
+        return any(credited("Fig. "+number,clean(s.get("text",""))) for s in shapes
+                   if not re.search(r'(?i)appendix|supplement|附图|补充|附录',s.get("text","")))
+    return False
 
 
 def evidence(plan,base):
@@ -255,6 +264,14 @@ def add(slide,item,base,zones=()):
             if "pt" in item:
                 for p in s.text_frame.paragraphs:
                     p.font.size=Pt(item["pt"])
+        elif kind=="row_guide":
+            from pptx.enum.shapes import MSO_SHAPE
+            from pptx.dml.color import RGBColor
+            s=slide.shapes.add_shape(MSO_SHAPE.RECTANGLE,x,y,w,h)
+            s.fill.solid()
+            s.fill.fore_color.rgb=RGBColor.from_string(item['color'])
+            s.line.fill.background()
+            s.shadow.inherit=False
         elif kind in ("image","paper_figure"):
             raw=slide_guard.figure(item,base) if kind=="paper_figure" else item.get("blob") or (base/item["file"]).read_bytes()
             with Image.open(io.BytesIO(raw)) as im:
@@ -370,6 +387,8 @@ def style_table(shape,item,w,h):
     from pptx.dml.color import RGBColor
     from pptx.enum.text import MSO_ANCHOR,PP_ALIGN
     st=item["table_style"]
+    colors=st.get('palette',{})
+    rows=colors.get('rows',('F0F4F7','F9FAFB'))
     widths=st.get("widths")
     if widths:
         ensure(len(widths)==len(shape.table.columns) and min(widths)>0,"table column proportions")
@@ -379,16 +398,40 @@ def style_table(shape,item,w,h):
         for j,cell in enumerate(row.cells):
             highlight=i and (i in st.get("highlight",[]) or [i,j] in st.get("focus",[]))
             cell.fill.solid()
-            cell.fill.fore_color.rgb=RGBColor.from_string(
-                st.get("head","173A50") if not i else st.get('tint','DAEFE9') if highlight else ("F0F4F7" if i%2 else "F9FAFB"))
+            if not i:
+                fill=colors.get('header') or st.get("head","173A50")
+                face=colors.get('header_ink','FFFFFF')
+            elif highlight:
+                fill,face=st.get('tint','DAEFE9'),st.get('emphasis','00695F')
+            else:
+                fill,face=rows[(i-1)%2],colors.get('letters','19354B')
+            cell.fill.fore_color.rgb=RGBColor.from_string(fill)
+            if colors.get('grid'):
+                from pptx.oxml.xmlchemy import OxmlElement
+                pr=cell._tc.get_or_add_tcPr()
+                for edge in ('B','T','R','L'):
+                    name='a:ln'+edge
+                    old=pr.find(qn(name))
+                    if old is not None:pr.remove(old)
+                    line=OxmlElement(name)
+                    line.set('w',str(int(Pt(.55))))
+                    solid=OxmlElement('a:solidFill')
+                    tint=OxmlElement('a:srgbClr');tint.set('val',colors['grid'])
+                    solid.append(tint);line.append(solid);pr.insert(0,line)
+            # Leave the row label inset untouched. Mixed headings gain room for a trailing unit.
+            if (not i and j and re.search(r'[\u3400-\u9fff]',cell.text)
+                    and re.search(r'[0-9A-Za-z]',cell.text)
+                    and cell.text.rstrip().endswith(('）',')',']','%','％'))):
+                cell.margin_left=cell.margin_right=Inches(.05)
             cell.vertical_anchor=MSO_ANCHOR.MIDDLE
             for p in cell.text_frame.paragraphs:
-                p.alignment=(PP_ALIGN.RIGHT if st.get("numeric") and j else PP_ALIGN.CENTER if j else PP_ALIGN.LEFT)
+                narrow=shape.table.columns[j].width < Inches(3.0)
+                p.alignment=(PP_ALIGN.CENTER if j else PP_ALIGN.LEFT)
                 p.space_after=Pt(0)
                 for r in p.runs:
                     r.font.size=Pt(st.get("pt",16))
                     r.font.bold=bool(not i or highlight)
-                    r.font.color.rgb=RGBColor.from_string("FFFFFF" if not i else st.get('emphasis','00695F') if highlight else "19354B")
+                    r.font.color.rgb=RGBColor.from_string(face)
                     if st.get("font"):
                         r.font.name=st["font"]
                         from lxml import etree
@@ -396,6 +439,33 @@ def style_table(shape,item,w,h):
                         east=pr.find(qn("a:ea"))
                         if east is None:east=etree.SubElement(pr,qn("a:ea"))
                         east.set("typeface",st["font"])
+
+def notes_link(pres):
+    """Link the existing notes master at presentation level so Notes Pages inherit its geometry."""
+    from pptx.opc.constants import RELATIONSHIP_TYPE as RT
+    from pptx.oxml.xmlchemy import OxmlElement
+    from pptx.oxml.ns import qn
+    rels=[r.rId for r in pres.part.rels.values() if not r.is_external and r.reltype==RT.NOTES_MASTER]
+    ensure(len(rels)==1,'check the template notes master relationship')
+    root=pres._element
+    groups=root.findall(qn('p:notesMasterIdLst'))
+    ensure(len(groups)<=1,'duplicate notes master lists')
+    if groups:
+        group=groups[0]
+    else:
+        group=OxmlElement('p:notesMasterIdLst')
+        after=1 if root.find(qn('p:sldMasterIdLst')) is not None else 0
+        root.insert(after,group)
+    ids=group.findall(qn('p:notesMasterId'))
+    ensure(len(ids)<=1,'ambiguous notes master')
+    if ids:
+        ensure(ids[0].get(qn('r:id'))==rels[0],'inconsistent notes master id')
+        return False
+    label=OxmlElement('p:notesMasterId')
+    label.set(qn('r:id'),rels[0])
+    group.insert(0,label)
+    return True
+
 
 def fresh(template):
     pres=Presentation(str(template))
@@ -443,6 +513,9 @@ def make(plan_file,out):
     out.mkdir(parents=True,exist_ok=False)
     if request is not None:save(out/"case-check.json",checked)
     file=out/"presentation.pptx"
+    # A newly instantiated master can have its relationship but lack the
+    # p:notesMasterIdLst entry. Speaker text then reads back but does not print.
+    notes_link(pres)
     pres.save(str(file))
     from projection import audit_scale
     audit_scale(file,plan,out)
@@ -456,7 +529,9 @@ def make(plan_file,out):
     for key,val in expected["template_parts"].items():
         if not key.startswith("ppt/theme/") or key in actual["template_parts"]:
             ensure(val==actual["template_parts"].get(key),"master/layout/theme mismatch")
-    issues=workbook_review(Presentation(str(file)))
+    reopened=Presentation(str(file))
+    ensure(not notes_link(reopened),'notes master reference lost while saving')
+    issues=workbook_review(reopened)
     plates,tracked,reviews,detail,pacing=[],[],[],[],[]
     from scope_guard import definition_pairs
     linked=[]

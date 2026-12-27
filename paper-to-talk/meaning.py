@@ -36,9 +36,42 @@ def objects(text):
             break
     return facts
 
+def scope_reminders(page,blocks):
+    """Review only. Material on the projection and in backup answers may be absent from the main talk."""
+    body='。'.join(str(s).replace('\n','') for s in blocks if not re.search(r'\bPDF pp?\.\s*\d',str(s)))
+    speech=page.get('speech') or speech_only(page.get('notes',''))
+    source=' '.join(v.get('quote','') for v in page.get('sources',[]))
+    for field,t in (('screen',body),('speech',speech)):
+        text=re.sub(r'\s+','',t)
+        for m in re.finditer(r'(?:每(?:个|种|组|项|题|人|次|家|位|台|例|批)|均|全部|一律)[^。！？]{0,18}?(\d{1,4})(种|项|例|组|次|人|个|轮|份|小时|分钟|秒|天|批)',text):
+            start=max(0,text.rfind('。',0,m.start())+1)
+            first=text[start:m.end()]
+            if re.search(r'通常|其余|一般|大多|除.+外|另外|除了|多数|只对|部分|常规|其他|分别',first): continue
+            tail=text[m.end():m.end()+75]
+            second=re.search(r'(?:仅有|只有|仅|例外|改为|除外|所有|全(?:部)?|只(?:取|测|剩)|则|其余|遍历|穷举).{0,18}?(\d{1,4})'+m[2],tail)
+            if second and m[1]!=second[1] and not re.search(r'其余|其他|另外|分组|分别',tail[:second.end()]):
+                yield dict(field=field,reason=f'“{m[0]}”与后面的“{second[1]}{m[2]}”适用于同一批对象吗？有例外时先限定前句，再说例外组。')
+                break
+    pooled=re.search(r'合并|合计|汇总|总体模型|联合(?:分析|模型)|pooled|combined (?:data|sample|model|across)',body+' '+source,re.I)
+    universal=re.search(r'(?:[二三四五六七八九\d两]+(?:类|种|组)|各组|所有)[^。！？]{0,21}?(?:都|均)(?:未|没有|有|能|表现|显示|不|显著|增加|减少)',body)
+    if pooled and universal and not re.search(r'时间窗|两种(?:解释|机制|假说|假设)|合并|合计|汇总|模型|两次检验',universal[0]):
+        yield dict(field='scope',reason='“'+universal[0]+'…”是否有分组检验？同页还有“'+pooled[0]+'”，合并分析不能直接推出每组的结果。')
+    # Require the reader to consider the premise rather than just filling in the final number.
+    for m in re.finditer(r'(?:假设|按给定|设定|基于|情景估算|外推|取值为|若按|assuming|scenario)[^。！？]{0,15}(?:。)?[^。！？]{0,72}',body,re.I):
+        line=m[0]
+        if not re.search(r'\d',line) or not re.search(r'估算|估计|推算|换算|预期|预测|情景|外推|assum|estimat|scenario',body+' '+speech,re.I):continue
+        if not re.search(r'假设|按作者|给定|若按|如果|前提|采用的参数|取值|设为|设定|在[^。]{2,32}(?:假定|条件)下(?:推算|估算)|assuming|assumptions?|if we|given the',speech,re.I):
+            yield dict(field='speech',reason='这项估计依赖哪些条件？“'+line[:54]+'”已经投影。主讲中也需要点明关键假设，备答留给计算细节。')
+            break
+    if re.search(r'汇报者(?:的)?(?:推断|解释|判断|观点)|个人解释|我们推测',body) and re.search(
+            r'(?:authors?|we)\s+(?:propose|speculate|suggest|hypothesize)|could also|alternatively|另一种解释|作者推测',source,re.I):
+        if not re.search(r'作者|原文|文中|the authors?',speech,re.I):
+            yield dict(field='speech',reason='原文也讨论了可能的原因。标为汇报者判断的内容中，哪些解释已由论文作者提出？')
+
 def reminders(page,blocks):
     title=page['claim']
     if page.get('role')=='cover':return
+    yield from scope_reminders(page,blocks)
     # Flag an underspecified outcome even where notes supply the missing noun.
     compact=re.sub(r'\s+','',title)
     head=re.search(r'(?:组|样品|处理|模型|策略|算法|方案|系统|装置|人群|团队|方法|组别|受试者|数据集|条件下|情况下)(?:在[^，。]{1,8}下)?(?:相对|平均|总体|比[^，。]{1,8}组|显著|约|仍|可|较|则|再|已|仅|更|多|少){0,4}(?:高出|低于|高于|低了|高了|提升|提高|上升|下降|减少|增加|低|高|相差|差了|改善|降低|达到)(?:约|了|至|到|近|超过)?[+\-−]?\d',compact)

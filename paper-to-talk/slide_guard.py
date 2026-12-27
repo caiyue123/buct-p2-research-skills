@@ -6,13 +6,111 @@ import posixpath
 import hashlib
 import math
 import re
+from functools import lru_cache
 
-def bbox_xml(raw):
+def poppler():
+    """Use one coordinate system for both the page view and the actual source clip."""
+    import shutil
+    return bool(shutil.which('pdftoppm') and shutil.which('pdftotext'))
+
+def pdf_package():
+    try:
+        import pymupdf as reader
+    except ImportError as error:
+        raise ValueError('原页读图需要 Poppler 的 pdftoppm、pdftotext，或可导入的 PyMuPDF。请核实环境，无法读图时说明限制。') from error
+    return reader
+
+def _shown(doc,n):
+    if doc.needs_pass:raise ValueError('Request an authorized readable PDF, protected source cannot be inspected.')
+    if not 1<=n<=len(doc):raise ValueError('physical PDF page out of range')
+    p=doc[n-1]
+    if (abs(p.mediabox.width-p.cropbox.width)>.01 or abs(p.mediabox.height-p.cropbox.height)>.01):
+        raise ValueError('Different PDF media and crop areas. Use Poppler for a verified full-page frame.')
+    return p
+
+def local_boxes(path,n=None):
+    """Expose a PyMuPDF word map in the same units as the rendered page, without saving the PDF."""
+    reader=pdf_package()
+    root=ET.Element('document',reader='PyMuPDF')
+    def bounds(node,box):
+        for k,v in zip(('xMin','yMin','xMax','yMax'),box):node.set(k,str(v))
+    with reader.open(str(path)) as doc:
+        for j in (range(1,len(doc)+1) if n is None else [int(n)]):
+            p=_shown(doc,j)
+            area=p.rect
+            pg=ET.SubElement(root,'page',width=str(area.width),height=str(area.height))
+            block={};line={};boxes={}
+            words=p.get_text('words')
+            if len(words)>30000:raise ValueError('Dense PDF text. Inspect the page separately.')
+            for x,y,u,v,s,b,l,_ in words:
+                if not s.strip():continue
+                rect=reader.Rect(x,y,u,v)*p.rotation_matrix
+                if rect.is_empty or not all(math.isfinite(a) for a in rect):continue
+                if b not in block:block[b]=ET.SubElement(pg,'block')
+                if (b,l)not in line:line[b,l]=ET.SubElement(block[b],'line')
+                word=ET.SubElement(line[b,l],'word')
+                word.text=s
+                bounds(word,rect)
+                for parent in (line[b,l],block[b]):
+                    if parent not in boxes:boxes[parent]=reader.Rect(rect)
+                    else:boxes[parent]|=rect
+            for node,box in boxes.items():bounds(node,box)
+    return root
+
+def local_pixels(path,n,scale=None,long_side=1200,clip=None):
+    """Rasterize an actual PDF with the installed library. Clip coordinates are PDF points."""
+    reader=pdf_package()
+    from PIL import Image
+    with reader.open(str(path)) as doc:
+        p=_shown(doc,int(n))
+        box=p.rect
+        if scale is None:scale=long_side/max(box.width,box.height)
+        if clip is not None:
+            x,y,w,h=clip
+            if min(x,y)<0 or min(w,h)<=0 or x+w>box.width+.001 or y+h>box.height+.001:
+                raise ValueError('clip outside paper')
+            box=reader.Rect(x,y,x+w,y+h)
+        if not 0<scale<=48 or math.ceil(box.width*scale)*math.ceil(box.height*scale)>36000000:
+            raise ValueError('large PDF area: select a smaller panel')
+        pix=p.get_pixmap(matrix=reader.Matrix(scale,scale),clip=box,alpha=False,colorspace=reader.csRGB)
+        return Image.frombytes('RGB',(pix.width,pix.height),pix.samples)
+
+def local_pages(path,extent):
+    lib=pdf_package()
+    with lib.open(str(path)) as doc:total=len(doc)
+    for i in range(1,total+1):
+        yield local_pixels(path,i,long_side=extent)
+
+@lru_cache(maxsize=3)
+def _orientations(path,size,stamp):
+    """Poppler can rotate words but leave its XHTML page frame unrotated."""
+    try:
+        from pypdf import PdfReader
+        with open(path,'rb') as f:
+            return tuple((p.rotation%180==90,float(p.mediabox.width),float(p.mediabox.height))
+                         for p in PdfReader(f,strict=False).pages)
+    except Exception:
+        return ()
+
+def bbox_xml(raw,source=None,first=1):
     """Only for Poppler's XHTML. Flag obsolete font control glyphs without altering page geometry."""
     s=raw.decode('utf-8','replace')
     s,n=re.subn(r'[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]', '\ufffd',s)
     if n:print('Review',n,'invalid control glyph(s) in bbox text on the original page. The image is unchanged.')
-    return ET.fromstring(s)
+    tree=ET.fromstring(s)
+    if source is not None:
+        from pathlib import Path
+        path=Path(source).resolve()
+        st=path.stat()
+        measures=_orientations(str(path),st.st_size,st.st_mtime_ns)
+        for i,node in enumerate(tree.findall('.//{*}page'),int(first)-1):
+            if not 0<=i<len(measures):continue
+            sideways,w,h=measures[i]
+            a,b=node.get('width'),node.get('height')
+            if sideways and abs(float(a)-w)<.05 and abs(float(b)-h)<.05:
+                node.set('width',b)
+                node.set('height',a)
+    return tree
 
 
 def package(path):
@@ -114,7 +212,8 @@ def figure(item,base):
     args=["-f",p,"-l",p]
     def invoke(args):
         return subprocess.run(args,check=True,timeout=40,capture_output=True).stdout
-    tree=bbox_xml(invoke(["pdftotext",*args,"-bbox",str(src),"-"]))
+    primary=poppler()
+    tree=bbox_xml(invoke(["pdftotext",*args,"-bbox",str(src),"-"]),src,p) if primary else local_boxes(src,p)
     page=tree.find(".//{*}page")
     if page is None or x+w>float(page.get("width")) or y+h>float(page.get("height")):raise ValueError("clip outside paper")
     words=[]
@@ -132,8 +231,16 @@ def figure(item,base):
         if not tokens or not any(found[i:i+len(tokens)]==tokens for i in range(len(found))):
             possible=[t for t in found if any(token in t for token in tokens)][:8]
             raise ValueError(f"missing or clipped figure label {key!r} on page {p}. Inspect the crop and TSV tokens {possible}")
-    crop=["-x",str(math.floor(x*3)),"-y",str(math.floor(y*3)),"-W",str(math.ceil((x+w)*3)-math.floor(x*3)),"-H",str(math.ceil((y+h)*3)-math.floor(y*3))]
+    # For an enlarged single row keep fine ticks and the zero line. Limit the higher
+    # resolution to small strips and keep the precise physical clip unchanged.
+    scale=5 if h<=22 and w<=360 and w>=5*h else 3
+    if not primary:
+        from io import BytesIO
+        data=BytesIO()
+        local_pixels(src,p,scale=scale,clip=(x,y,w,h)).save(data,format='PNG')
+        return data.getvalue()
+    crop=["-x",str(math.floor(x*scale)),"-y",str(math.floor(y*scale)),"-W",str(math.ceil((x+w)*scale)-math.floor(x*scale)),"-H",str(math.ceil((y+h)*scale)-math.floor(y*scale))]
     with tempfile.TemporaryDirectory() as td:
         stem=Path(td)/"extract"
-        invoke(["pdftoppm",*args,"-singlefile","-r","216",*crop,"-png",str(src),str(stem)])
+        invoke(["pdftoppm",*args,"-singlefile","-r",str(72*scale),*crop,"-png",str(src),str(stem)])
         return stem.with_suffix(".png").read_bytes()

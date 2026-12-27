@@ -92,8 +92,64 @@ def source_data(page):
             problems.append(("scope_mismatch",chosen))
     return facts,locations,problems,chosen
 
+def probability_cells(sources):
+    """Find possible P columns, never assume two tests share one significance value.
+    Use a nearby header and an aligned numeric row within the cited page. A flattened
+    table may drop trailing blank cells, so candidates always require verification.
+    """
+    headers=[]
+    for s in sources:
+        for j,line in enumerate(s['quote'].splitlines()):
+            cols=clean(numeric_text(line)).split()
+            at=[i for i,c in enumerate(cols) if c in ('p','p-value','pvalue','p值')]
+            if len(at)!=1 or not at[0]:continue
+            # A multi-line quotation can be flattened to one string. Require actual
+            # neighbouring statistic column names, not a sentence defining the terms.
+            i=at[0];stats=('se','s.e.','df','t','z','f','χ²','vif','estimate','n','sd','statistic')
+            if cols[i-1] not in stats:continue
+            if i<len(cols)-1 and (i<2 or cols[i-2] not in stats) and cols[i+1]!='vif':continue
+            rest=cols[i+1:i+2] if cols[i+1:i+2]==['vif'] else []
+            start=(s.get('lines') or [None])[0]
+            headers.append((s.get('page'),start+j if start else None,rest))
+    out=defaultdict(list)
+    # An article can also have an inline test described as “a P value of …”.
+    # Equality is not inferred from a bound or from an unrelated decimal in prose.
+    direct=re.compile(r'(?i)(?<![A-Za-z0-9])p(?:[ \t‐‑-]*value|[ \t]*值)\s*(?:of\b|is\b|was\b|为|是|[=:：])\s*('+NUM+r')(?![\d%％]|[.]\d|[ \t]*[×±%％])')
+    for s in sources:
+        for j,line in enumerate(s['quote'].splitlines()):
+            for hit in direct.finditer(numeric_text(line)):
+                x=dec(hit[1])
+                if not 0<=x<=1:continue
+                start=(s.get('lines') or [None])[0]
+                span=s.get('lines') or []
+                joined=len(span)==2 and span[-1]>span[0] and '\n' not in s['quote']
+                rec=dict(page=s.get('page'),line=None if joined else start+j if start else None,
+                         excerpt=line[max(0,hit.start()-70):hit.end()+70].strip(),kind='prose')
+                if joined:rec['span']=span
+                if rec not in out[x]:out[x].append(rec)
+    for pg,n,after in headers:
+        for s in sources:
+            if s.get('page')!=pg:continue
+            for j,line in enumerate(s['quote'].splitlines()):
+                start=(s.get('lines') or [None])[0]
+                loc=start+j if start else None
+                if n and loc and not n<loc<=n+28:continue
+                a=numeric_text(line).split()
+                values=[]
+                for token in reversed(a):
+                    if not re.fullmatch(NUM,token):break
+                    values.insert(0,dec(token))
+                if len(values)<3:continue
+                offset=-2 if after and values[-1]>=1 and len(values)>3 else -1
+                x=values[offset]
+                if 0<=x<=1:
+                    rec=dict(page=pg,line=loc,excerpt=line.strip()[:170])
+                    if rec not in out[x]:out[x].append(rec)
+    return out
+
 def inspect_page(page,slide,base=None,cache=None,docs=None):
     facts,rows,problems,scope=source_data(page)
+    probability=None
     out=[]
     def log(obj,code,status,**details):
         out.append(dict(object=str(obj),test=code,status=status,**details))
@@ -115,8 +171,20 @@ def inspect_page(page,slide,base=None,cache=None,docs=None):
                 metric and page.get("comparison_metric") and clean(metric)!=clean(page["comparison_metric"])):
             log(obj,"metric_mismatch","review",label=label,observed=metric,expected=page["comparison_metric"])
             return
+        nonlocal probability
         u=unit(u)
         possible={x for x,uv in target if not uv or not u or u==uv}
+        if kind=="pair" and not u and clean(label) in ("p","p-value","p value","p值","p 值"):
+            if probability is None:probability=probability_cells(page['sources'])
+            if probability and (v in probability or v in possible):
+                places=probability.get(v,[])
+                locs=", ".join(str(p['page'])+("."+str(p['line']) if p['line'] else
+                                  "."+"-".join(map(str,p['span'])) if p.get('span') else "") for p in places[:5])
+                hint=("候选来源 "+locs if places else "该值出现在正文")
+                log(obj,"boundary_test_assignment","review",value=str(v),candidates=places[:6],
+                    other_values=sorted(str(x) for x in set(probability)|possible if x!=v),
+                    reason="P = "+str(v)+"，"+hint+"。核对检验、尺度、表头和比较组。不要套用另一项检验的 P 值。")
+                return
         state="review"
         if target and v not in possible:
             state="conflict"

@@ -217,6 +217,9 @@ def hint(text,grid):
         elif len(groups)==1 and len(cond)<=1:
             idx,=groups.values()
             if len(idx)==1:
+                # One named dataset is not a pair of methods. Do not turn a tied
+                # rank within the row into a comparison across unrelated rows.
+                if not cond and re.search(r'并列(?:最[高低大小快慢]|第一)',text):continue
                 pairs=[(idx[0],j) for j in range(1,len(matrix[0])) if j!=idx[0]]
             elif len(idx)==2:
                 years=[re.findall(r"\b(?:19|20)\d\d\b",matrix[0][j]) for j in idx]
@@ -276,6 +279,35 @@ def _named(labels,text):
         hits.append((a,b,i))
     return hits
 
+def unnamed_pair(text,grid):
+    """Two groups are compared, but their names cannot both be mapped to literal row keys."""
+    import unicodedata
+    if len(grid)!=3 or len(grid[0])<2 or any(len(r)!=len(grid[0])for r in grid):return
+    text=unicodedata.normalize('NFKC',text).strip()
+    if _SKIP.search(text) or re.search(r'凭|不能|而非|不应|拟议|请问|或是|为例|建议|想象|\b(?:example|hypothetical|rather|suppose)\b',text,re.I):return
+    found=list(re.finditer(r'高于|低于|大于|小于|等于|相比|(?:比(?!例|率|值|重|较|如|方|对|赛|拼)|相较).{1,20}?(?:更高|更低|更大|更小|高|低|相同)|\b(?:higher|greater|lower|smaller|larger|less)\s+than\b',text,re.I))
+    if len(found)!=1:return
+    if not (len(re.findall(r'(?<![每两二分划])组(?![间内别合成织])',text))>=2 or len(re.findall(r'\bgroup\b',text,re.I))>=2):return
+    labels=[str(r[0]).strip()for r in grid]
+    if len({r for _,_,r in _named(labels,text)})>=2:return
+    flat=re.sub(r'\s+','',text)
+    anchors=[re.sub(r'\s+','',unicodedata.normalize('NFKC',s))for s in labels[1:]]
+    if all(a and a in flat for a in anchors):return
+    # Conditions may be the two column labels instead.
+    if len({i for _,_,i in _named(grid[0],text)})>=2:return
+    concepts=[]
+    for c,title in enumerate(grid[0][1:],1):
+        term=re.sub(r'\s*\([^()]+\)\s*$','',unicodedata.normalize('NFKC',str(title))).strip()
+        if len(term)>=2 and term in text:concepts.append(c)
+    if len(concepts)!=1:return
+    j=concepts[0]
+    a,b=[str(row[j])for row in grid[1:]]
+    if not all(re.fullmatch(r'[−+-]?\d+(?:\.\d+)?[%‰]?',v)for v in (a,b)):return
+    return ('比较句中的组名未能与两行一一对应。请说明 '+labels[1]+'、'+labels[2]+' 各是哪组。'
+            +str(grid[0][j])+' 的原行顺序为 '+a+'、'+b+'，不能据简称自动判定方向。')
+
+
+
 def _opposite(sentence,grid):
     import unicodedata
     text=unicodedata.normalize('NFKC',sentence).strip()
@@ -327,6 +359,89 @@ def _scope_hint(text,grid):
                      r'(?:降低|增加|减少|提高|下降|上升|更[高低大小长短])了?\s*[约近超一二三四五六七八九十百千万两半\d]',text)):
         return
     return hint(text,grid)
+
+def rank_reading(phrase,grid,page):
+    """Only suggest a counterexample. 'Better' needs explicit evidence of a preferred direction."""
+    import unicodedata
+    text=unicodedata.normalize('NFKC',phrase).strip()
+    if len(text)>92 or _SKIP.search(text.replace('不及','')) or BLOCK.search(text):return
+    if re.search(r'显著|幅度|优于或|约等于|统计|上下限|差异|改善量|速率变化|[。；;].+|\bsignifican',text,re.I):return
+    pair=list(re.finditer(r'优于|不及|领先|落后|\b(?:outperforms?|worse than|better than|trails)\b',text,re.I))
+    if len(pair)!=1 or len(PRED.findall(text))>1:return
+    op=pair[0]
+    if len(grid)<3 or len(grid[0])<2 or any(len(r)!=len(grid[0])for r in grid):return
+    matrix=[[unicodedata.normalize('NFKC',str(v)).strip()for v in row]for row in grid]
+    # Resolve the metric by its full column name, never by a value that happens to match.
+    hit=_named(matrix[0],text)
+    if len(hit)==1:j=hit[0][2]
+    elif not hit and len(matrix[0])==2:j=1
+    else:return
+    header=matrix[0][j]
+    def preference(s):
+        high=re.search(r'准确率|正确率|召回率|精确率|命中率|\b(?:accurac(?:y|ies)|recall|precision|F1(?:[\s-]score)?|AUROC|AUC)\b',s,re.I)
+        low=re.search(r'错误率|误差|延迟|时延|损失|\b(?:RMSE|MSE|MAE|error|loss|latency)\b',s,re.I)
+        if bool(high)!=bool(low):return 'high' if high else 'low'
+        return 'mixed' if high else ''
+    source=header
+    if not preference(header):
+        pattern=r'(?:表|Table)\s*([A-Za-z]?\d+(?:\.\d+)*)(?![a-z0-9])'
+        tags={v.casefold() for v in re.findall(pattern,page.get('table_id') or page.get('locator') or '',re.I)}
+        captions=set()
+        for r in page.get('sources',[]):
+            raw=r.get('quote','').strip()
+            m=re.match(pattern,raw,re.I)
+            if m and {m[1].casefold()}==tags:captions.add(raw[:240])
+        if len(captions)!=1:return
+        source=captions.pop()
+        if preference(' '.join(matrix[0])+' '+source)!=preference(source):return
+    better=preference(source)
+    if better not in ('high','low') or preference(text+' '+source)!=better:return
+    # Keep acronyms case sensitive. A partial label is only considered if all
+    # the remaining rows would also contradict the ranking.
+    labels=[r[0] for r in matrix]
+    def resolve(fragment):
+        ids={i for _,_,i in _named(labels,fragment)}
+        for k,label in enumerate(labels[1:],1):
+            abbr=re.search(r'\(([A-Za-z][A-Za-z0-9-]{1,13})\)$',label)
+            if not abbr or UNITS.fullmatch(abbr[1]) or not re.search('[A-Z]',abbr[1]):continue
+            if _named(['',abbr[1]],fragment):ids.add(k)
+        if ids:return (next(iter(ids)),True)if len(ids)==1 else (0,False)
+        frag=re.sub(r'[\s。，,:]+$','',fragment.lstrip())
+        part={k for k,t in enumerate(labels[1:],1)if re.match(r'[\u3400-\u9fff]{2}',t) and frag.startswith(t[:2])}
+        return (next(iter(part)),False)if len(part)==1 else (0,False)
+    first,complete=resolve(text[:op.start()])
+    other,exact=resolve(text[op.end():])
+    if not first or not complete or not other or first==other:return
+    if re.search(r'相对|相比|与|较之|[<>≈≤≥]',text):return
+    ends=[axis(labels[i]) for i in (first,other)]
+    if any(UNITS.fullmatch(x)for x in ends) and ends[0]!=ends[1]:return
+    def value(i):
+        m=re.fullmatch('('+NUM+r')\s*(%|‰)?',matrix[i][j])
+        if m:return dec(m[1]),m[2]
+    a=value(first);b=value(other)
+    if not a or not b or a[1]!=b[1] or a[0]==b[0]:return
+    wanted=(re.fullmatch(r'优于|领先|outperforms?|better than',op[0],re.I)is not None)==(better=='high')
+    if (a[0]>b[0])==wanted:return
+    if not exact:
+        for i in range(1,len(matrix)):
+            if i==first:continue
+            v=value(i)
+            if not v or v[1]!=a[1] or v[0]==a[0] or (a[0]>v[0])==wanted:return
+    return dict(condition=header,target=labels[first],baseline=labels[other],values=[str(a[0]),str(b[0])],
+                at=[[first,j,other,j]],basis=source[:125],abbreviated=not exact,preference=better)
+
+
+def rank_review(page,slide,grid,log):
+    from meaning import _clause,speech_only
+    roles=[(sh.get('id'),sh['text'])for sh in slide.get('shapes',[])if sh.get('text') and sh.get('name')not in ('citation','page_number','Attribution')]
+    roles.append(('speech',speech_only(slide.get('notes',''))))
+    for role,text in roles:
+        for line in _clause(text):
+            cross=rank_reading(line,grid,page)
+            if cross:
+                log(role,'comparison_scope','review',excerpt=line,possible=[cross],
+                    reason='表头或所引表题指向另一种排序，核对指标方向与组名。'+str(cross['target'])+' / '+str(cross['baseline'])+' → '+' / '.join(cross['values']))
+
 
 def review_words(slide,table,log):
     from meaning import _clause,speech_only
@@ -389,6 +504,7 @@ def check_comparison(page,slide,log):
     if len(tables)==1:
         grid=tables[0]['table']
         visited=review_words(slide,grid,log)
+        if s is None:rank_review(page,slide,grid,log)
         # Wording picked from an actual shape or main speech is allowed to be
         # more specific than the section heading. No silent Q&A substitutions.
         if page.get('point') and page.get('point')!=page.get('claim'):
@@ -453,4 +569,3 @@ def check_comparison(page,slide,log):
                 log(obj,"comparison_wording","review",excerpt=text,expected=ref,source=s["source"],focus=focus)
     except (IndexError,KeyError,ValueError,ArithmeticError,TypeError,AttributeError) as e:
         log("claim","comparison_invalid","conflict",reason=str(e))
-

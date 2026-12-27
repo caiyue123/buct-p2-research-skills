@@ -5,7 +5,11 @@ from decimal import Decimal, InvalidOperation
 from collections import defaultdict
 from deck import norm
 
-EXHIBIT=re.compile(r'(?i)(?<![A-Za-z])(?P<kind>table|tab\.?|fig(?:ure)?\.?|图|表)\s*(?P<n>[sA]?\d+(?:\.\d+)*)(?!\d|\.\d)')
+from originals import SERIES,series
+def _label(prefix):
+    return re.compile(r'(?i)'+SERIES+r'(?<![A-Za-z])(?P<kind>table|tab\.?|fig(?:ure)?\.?|图|表)\s*(?P<n>'+prefix+r'?\d+(?:\.\d+)*)(?!\d|\.\d)')
+EXHIBIT=_label('[sA]')
+LOOKUP=_label('[A-Z]')  # Broader only in the advisory reading index.
 CUES=[
  ('样本与对照',r'\b(?:sample size|excluded?|excluding|subset|matched|pair(?:ed|ing)|baseline|reference (?:set|group|system)|validation set|test set|participants|controls?)\b|样本|配对|入组|剔除|基准组'),
  ('实施条件',r'\b(?:batch size|hardware|inference time|deployed|warm[- ]?up|protocol|trained (?:on|for)|random (?:seed|initial)|\d+ (?:times|runs?|trials?|replications?|iterations?|events?|repeats?|subjects?))\b|(?:测量|重复|试验|运行)\s*\d+\s*(?:次|组)|随机种子'),
@@ -13,10 +17,10 @@ CUES=[
  ('边界与例外',r'\b(?:except (?:for|that)|cannot|caution|limitation[s]?|in contrast|uncertain(?:ty)?|unlike|not (?:statistically |necessarily |directly )?(?:significant|comparable|imply))\b|例外|不一定|局限|无法判断')]
 CUES=[(k,re.compile(p,re.I)) for k,p in CUES]
 
-def exhibits(s):
-    for m in EXHIBIT.finditer(s):
+def exhibits(s,pattern=EXHIBIT):
+    for m in pattern.finditer(s):
         table=m['kind'].lower().startswith(('tab','表'))
-        yield ('表' if table else '图')+m['n'].upper()
+        yield series(m[0])+('表' if table else '图')+m['n'].upper()
 
 def outline(lines,task):
     """Bounded references into the numbered physical pages. No fabricated page order."""

@@ -10,7 +10,7 @@
 | [多步骤数据分析](analysis-replay/SKILL.md) | 从原件核对样本、还原一个估计，比较分层和样本选择的影响 | [七行练习](analysis-replay/guide.md) · [按任务配置](analysis-replay/recipes.md) |
 | [系列图一致性](series-style/SKILL.md) | 素材与插槽、箭头方向和复用计划 | [验证](series-style/SUBMISSION.md) |
 | [科研图标签校对](figure-label-guard/SKILL.md) | 局部差异、保护区与逐字回读 | [验证](figure-label-guard/SUBMISSION.md) |
-| [论文转学术 PPT](paper-to-talk/SKILL.md) | 逐页主张与原文、原生表格、讲稿和实际导出画面 | [制稿手册](paper-to-talk/session.md) · [改稿示例](paper-to-talk/craft.md) |
+| [论文转学术 PPT 8.0](paper-to-talk/SKILL.md) | 一稿生成可编辑幻灯片、原图和逐页讲稿，核对表格与复算，按原始证据复跑 | [制稿手册](paper-to-talk/guide.md) · [四页示例](paper-to-talk/example.md) · [方法与实测](paper-to-talk/SUBMISSION.md) |
 | [学术 PPT 生成与编辑 7.5](deck-revision/SKILL.md) | 论文与模板制稿、讲稿查表、原生图与误差线联动勘误、授权区外画面对比 | [试用示例](deck-revision/usage.md) · [逐格核对](deck-revision/values.md) · [开发与实测](deck-revision/SUBMISSION.md) |
 | [学术 PPT 模板与格式适配 8.0](template-transfer/SKILL.md) | 母版与占位符迁移、可编辑图表、论文分图与逐页证据 | [五个练习](template-transfer/usage.md) · [版式与图表](template-transfer/design.md) · [导出复核](template-transfer/review.md) · [方法与实测](template-transfer/SUBMISSION.md) |
 
@@ -77,9 +77,9 @@ python -B analysis-replay/join_example.py annotated --complete-tags
 
 ### 试做一份学术报告
 
-[论文转学术 PPT 6.2.4](paper-to-talk/SKILL.md)适用于组会、学术会议、结课答辩和竞赛评议。将论文全文、指定模板、听众、页数和时长交给加载该目录的 Agent。先看[中文写法和页序](paper-to-talk/craft.md)，或用下面的虚构数据检查本机能否生成和导出可编辑幻灯片。
+[论文转学术 PPT 8.0](paper-to-talk/SKILL.md)适用于组会、学术会议、课堂和竞赛。先按[制稿手册](paper-to-talk/guide.md)准备 Python 依赖、字体和 Office 环境。可从[虚构的幼苗实验](paper-to-talk/example.md)开始，试做四页报告。再把自己的论文、模板、听众、页数与时长交给 Agent。用 `report.py open` 读取原件，将页级主张、原文行号、图表和讲稿写进 `talk.md`。用 `build` 出稿，核对实际投影、原图与备注后再用 `finish` 和 `check` 定版。
 
-按[制稿手册](paper-to-talk/session.md)安装演示文稿依赖，准备中文字体、Poppler 和 PowerPoint 或 LibreOffice。在仓库根目录运行，使用尚不存在的输出目录。
+还有一个可选的自动演示。在仓库根目录运行下列命令，使用尚不存在的输出目录。
 
 ```sh
 python -B paper-to-talk/workshop.py example-talk --checks --engine auto

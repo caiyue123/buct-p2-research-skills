@@ -3,6 +3,31 @@ import re
 from collections import defaultdict
 import unicodedata as ud
 
+def suspicious_text(pages):
+    """Flag layout extraction failures before values are used. Never repair a sign by guessing."""
+    rows=[]
+    lead=re.compile(r'(?<!\S)[,;:]\s?0[.]\d{2,}(?!\d)')
+    garbled=re.compile(r'\(cid:\d+\)|\ufffd|[\ue000-\uf8ff]',re.I)
+    for i,lines in enumerate(pages,1):
+        symbols=[];missing=[]
+        for j,t in enumerate(lines,1):
+            if lead.search(t):symbols.append((j,t))
+            if re.search(r'\d',t) and garbled.search(t):missing.append((j,t))
+        if len(symbols)>=2:
+            rows.append((i,'数字前反复出现孤立标点。比较符和正负号可能转码错误。',symbols))
+        if missing:
+            rows.append((i,'数字旁含未知字形。检查指数、单位和运算符。',missing))
+    return rows
+
+def print_risks(rows):
+    if not rows:return ''
+    out=['请先看原页。不同工具可能同时读错同一字形。保留原文短引，另记目视读数及理由，无法辨认时保留缺项。']
+    for i,why,locations in rows[:6]:
+        spots=', '.join(f'{i}.{j}' for j,_ in locations[:3])
+        out.append(f'第 {i} 页　{why}  核查 {spots} 等 {len(locations)} 行。')
+    if len(rows)>6:out.append('其他疑点页　'+', '.join(str(x[0]) for x in rows[6:]))
+    return '\n'.join(out)
+
 def test_locations(pages):
     """Index explicitly reported test-statistic/p-value pairs. Never pair analyses by topic."""
     stat=re.compile(r'(?i)(?<![\w.])(?:z|t|F|χ2)(?:\s*\([\d ,\.]+\))?\s*=\s*[−+-]?(?:\d*\.)?\d+'
@@ -16,20 +41,57 @@ def test_locations(pages):
                 left=' '.join(rows[max(0,j-2):j-1]+[window[:m.start()]]).strip()[-72:]
                 yield f'{i}.{j}  {left}  {m.group()}'
 
+def exhibit_index(book):
+    """Index caption leads and references on physical lines. Do not alter source text or crop IDs."""
+    from experiment_plan import LOOKUP,exhibits
+    from originals import SERIES,series
+    # Paired references are discussion only. Do not invent intervening members of a range.
+    number=r'([A-Z]?\d+(?:\.\d+)*)(?:[a-z])?(?![A-Za-z0-9]|\.\d)'
+    pair=re.compile(SERIES+r'(?<![a-z])(?P<plural>fig(?:ure)?s|tables|tabs)\.?\s+'+
+                    number+r'\s+(?:and|&)\s+'+number,re.I)
+    found=defaultdict(list)
+    for p,lines in book.items():
+        for j,text in enumerate(lines,1):
+            norm=re.sub(r'\bT\s+able\b','Table',ud.normalize('NFKC',text).strip(),flags=re.I)
+            labels=list(dict.fromkeys(exhibits(norm,LOOKUP)))
+            for both in pair.finditer(norm):
+                stem=series(both[0])+('图' if both['plural'].lower().startswith('f') else '表')
+                for n in both.group(2,3):
+                    k=stem+n.upper()
+                    if k not in labels:labels.append(k)
+            if not labels:continue
+            m=LOOKUP.match(norm)
+            rank=0
+            if m:
+                tail=norm[m.end():]
+                # Prose can start with the same label. Only the first mention can be the heading.
+                if not re.search(r'\.{3,}|…{2,}',tail):
+                    if re.match(r'^\s*[.:：。|–—]\s*\S',tail):
+                        rank=1 if re.match(r'(?i)^\.\s+(?:In this (?:figure|table)|We (?:also|then|next))\b',tail) else 2
+                    elif re.match(r'^\s+[^\s.,;，。；)]',tail) or re.match(r'^[\u3400-\u9fff]',tail):
+                        if not re.match(r'(?i)^\s*(?:(?:also|shows?|lists?|has|gives?|reports?|presents?|illustrates?|displays?|depicts?|provides?|compares?|contains?|summari[sz]es?|demonstrates?|describes?|indicates?|uses?|includes?|corresponds?|is|was|and|of|in|for)\b|(?:所示|中|的|为|给出|展示|列[出示]|显示|说明|可见|表明|和|及|与))',tail):
+                            rank=1
+            for k,label in enumerate(labels):
+                found[label].append((p,j,text,rank if k==0 else 0))
+    result={}
+    for label,hits in found.items():
+        peak=max(t[3] for t in hits)
+        caps=[t[:3]for t in hits if t[3] and t[3]==peak]
+        refs=[t[:3]for t in hits if not t[3] or t[3]<peak]
+        result[label]=(caps,refs)
+    return result
+
 def reading(pages,task):
-    from experiment_plan import exhibits
-    indexed=defaultdict(list)
+    from experiment_plan import exhibits,LOOKUP
+    indexed=exhibit_index(dict(enumerate(pages,1)))
     counts=defaultdict(lambda:defaultdict(list))
-    requested=list(dict.fromkeys(exhibits(task)))
+    requested=list(dict.fromkeys(exhibits(task,LOOKUP)))
     kind=re.compile(r'(?i)\b(?P<set>test(?:ing)?|train(?:ing)?|validation|development|control|intervention|evaluation|validation cohort|held.out)\s*(?:data\s*set|sample|set|data|cohort|group|subset|examples?)?\s*(?:[,:;() ]|of|consist(?:ing|s|ed)?|has|had|contains?|include[sd]?|with|compris(?:ed|ing|es)|was|is|n\s*=){0,12}?\s*(?P<n>\d{2,7})\s*(?:paired\s+|test\s+)?(?:cases|records|samples|pairs|patients|observations|instances|questions|examples|images|participants|subjects|measurements)\b')
     chinese=re.compile(r'(?P<set>训练|验证|测试|对照|干预)(?:集|组|数据集)(?:包含|包括|纳入|由|共有?|有|为|取|使用|保留|\s|：){0,7}(?P<n>\d{2,7})\s*(?:个|条|例|名|张|份|组|项)')
     for i,rows in enumerate(pages,1):
         for j,line in enumerate(rows,1):
             key=f'{i}.{j}'
             folded=re.sub(r'\b(T) +able\b',r'\1able',ud.normalize('NFKC',line),flags=re.I)
-            for label in set(exhibits(folded)):
-                if not requested or label in requested:
-                    indexed[label].append((key,folded[:140],bool(re.match(r'(?i)^\s*(?:tab|fig|图|表)',folded))))
             text=' '.join([folded]+rows[j:j+1])
             for rx in (kind,chinese):
                 for m in rx.finditer(text):
@@ -47,9 +109,9 @@ def reading(pages,task):
             for n,items in list(values.items())[:6]:
                 report.append(f'  {n}   '+', '.join(x[0] for x in items[:4])+'   '+items[0][1])
     for tag in (requested or list(indexed))[:15]:
-        items=indexed[tag]
-        cap=[x for x in items if x[2]]
-        refs=[x[0] for x in items if not x[2]]
+        matches,mentions=indexed.get(tag,([],[]))
+        cap=[(f'{p}.{j}',t[:140])for p,j,t in matches]
+        refs=[f'{p}.{j}' for p,j,t in mentions]
         report.append(f'{tag}   疑似图表题 '+(', '.join(x[0] for x in cap[:6]) or '需查原页')+
                        '   文中讨论 '+(', '.join(refs[:10]) or '需查原页'))
         if cap:report.append('  '+cap[0][1])

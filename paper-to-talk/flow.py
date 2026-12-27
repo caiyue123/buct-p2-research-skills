@@ -20,7 +20,7 @@ def job(case,inputs=None):
         if explicit is not None:
             f=Path(explicit).resolve()
             ensure(f.is_file(),'missing selected '+role+': '+str(f))
-            ensure(not entry or entry['sha256']==sha(f),'cannot replace specified '+role+' in ticket')
+            ensure(not entry or entry.get('inferred') or entry['sha256']==sha(f),'cannot replace specified '+role+' in ticket')
         else:
             ensure(entry,'read the task and specify --'+role+' explicitly if the ticket uses an unrecognized field')
             f=case.parent/entry['file']
@@ -177,7 +177,13 @@ def sheet(root):
             subprocess.run(['pdftoppm','-scale-to','1280','-png',str(root/'presentation.pdf'),
                             str(root/'review-page')],check=True,timeout=140)
             print('Inspect',root/'review-page-*.png')
-        else:print('Inspect the real PDF in a viewer. No optional PDFium preview.')
+        else:
+            from slide_guard import local_pages
+            try:
+                for n,image in enumerate(local_pages(root/'presentation.pdf',1280),1):
+                    image.save(root/f'review-page-{n}.png')
+                print('Inspect',root/'review-page-*.png')
+            except Exception as e:print('Inspect the real PDF in a viewer. No preview.',str(e)[:150])
         return
     with pdfium.PdfDocument(str(root/'presentation.pdf')) as doc:
         for first in range(0,len(doc),6):
@@ -252,6 +258,10 @@ def reading_copy(root,result):
         '位置用文件页及行号表示。数字后的括号是同一数值在引文中的位置，不能据此确认单位。图中读数仍要看原页。',
         '详细记录见 check.json、numbers.json、evidence-check.json、line-review.json。全部备答见 rehearsal.md。']
     if result.get('exceptions'):lines.append('有未处理的异常，先看 check.json 和原始检查输出。')
+    for entry in read('rehearsal.json').get('pages',[]):
+        for reminder in entry.get('meaning_review',[]):
+            if reminder.get('field') in ('screen','speech','scope'):
+                lines.append(f"第 {entry['slide']} 页　{reminder['reason']}")
     if visual.get('notice'):lines.append('未能检查换行，需手动查看导出件的断行和文字颜色。')
     if visual.get('contrast_notice'):lines.append('实图对比度抽查未完成，需逐页查看标题、副标题、正文和出处。')
     tail=''
@@ -330,6 +340,7 @@ def review(root,compact=False):
     reading_copy(root,result)
     print('Review the actual statements and cited passages together in',root/'review.txt')
     sheet(root)
+    return result
 
 def close(args):
     plan,root,case=paths(args.run)

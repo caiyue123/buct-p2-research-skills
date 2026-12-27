@@ -21,7 +21,7 @@ def evidence_path(p):
         return [i+1 for i,a in enumerate(refs) if a['page'] in pictures]
     return list(range(1,len(refs)+1))
 
-def verify_lines(p,slide):
+def verify_lines(p,slide,*,preview_only=False):
     """Check the declared direction of data travel again on the *saved* cell strings."""
     from podium import bind_rows
     from reading import check_setup
@@ -31,12 +31,19 @@ def verify_lines(p,slide):
     if any('display_row' in r for r in p['sources']):
         if len(actual)!=1:return ['bind a single native matrix']
         faults.extend(bind_rows(actual[0],p['sources'])['issues'])
+        if any('printed_labels' in r for r in p['sources']):
+            from podium import check_printed
+            faults.extend(check_printed(p['sources'],p['items'],None if preview_only else slide['shapes']))
     if len(actual)!=1:
         if p.get('cell_fields'):faults.append('cell fields require one native table')
         return faults
     cells=actual[0]
     from table_voice import verify
     faults.extend(verify(p,slide,cells))
+    for obj in p['items']:
+        if obj.get('difference'):
+            from table_voice import audit_difference
+            faults.extend(audit_difference(cells,obj['difference']))
     for ref in p['sources']:
         if not ref.get('columns'):continue
         fields=numeric_fields(ref['quote'][len(ref['row']):])
@@ -68,6 +75,10 @@ def entry(p):
         if image_scale(obj):evidence['projection']=image_scale(obj)
         evidence.update(figure=obj['figure_id'],page=obj['page'],clip_pt=obj['clip_pt'],
                         required_labels=obj['retain'],visual_labels=obj.get('visual_labels'),caption_key=obj['condition'])
+    panels=[o for o in p['items'] if o.get('kind') in ('paper_figure','image')]
+    if len(panels)>1 or panels and obj.get('kind')=='table':
+        evidence['panels']=[{k:o[k] for k in ('kind','origin','figure_id','page','clip_pt','retain','reading',
+                    'visual_labels','condition','caption_address') if k in o} for o in panels]
     if obj.get('kind')=='image':evidence.update(origin=obj.get('origin',{}))
     if obj.get('ranges'):
         evidence['interval_plot']=obj['ranges']
@@ -81,11 +92,28 @@ def entry(p):
         evidence['highlighted_rows']=[rows[i][0] for i in st.get('highlight',[]) if 0<i<len(rows)]
         from table_voice import outline
         evidence['native_table']=outline(rows,st.get('focus',[]))
+        if obj.get('difference'):evidence['difference']=obj['difference']
         if p.get('cell_fields'):evidence['linked_readings']=p['cell_fields']['reads']
         if (p.get('cell_fields') or {}).get('trial_sources'):
             evidence['trial_sources']=p['cell_fields']['trial_sources']
     return dict(role=p.get('role',''),cue=p.get('speech',p['notes']),qa=p.get('qa'),credit=p.get('locator'),
                 evidence=evidence,estimated_speech_s=seconds(p.get('speech',p['notes'])))
+
+def sync_issues(p):
+    """Checkable faults from manual edits. Keep a partial draft even if these block the final export."""
+    from meaning import point_record
+    point=point_record(p)
+    if point and point.get('error'):
+        yield '主张与本页正文和主讲均不匹配。核对 point、讲稿和载入的稿件版本。'
+    text=' '.join(o.get('text','') for o in p['items'] if o.get('kind')=='text')
+    if p.get('locator') and norm(p['locator']) not in norm(text):
+        yield '投影出处与页级记录不符。用 set_credit(页码, 短出处) 同步，或一并修改 citation、locator 和备注。'
+    if p.get('locator') and norm(p['locator']) not in norm(p.get('notes','')):
+        yield '备注中少了当前短出处。核对 locator 与 notes。'
+    if p.get('speech') and not norm(p.get('notes','')).startswith(norm(p['speech'])):
+        yield '当前备注与主讲文本不同。核对 speech 和 notes 的开头。'
+    if any(norm(q) not in norm(p.get('notes','')) for q in p.get('qa') or []):
+        yield '备答没有完整写入备注。核对问题与答案。'
 
 def rehearsal(pages,brief):
     from attribution import checks
@@ -147,7 +175,7 @@ def rehearsal(pages,brief):
             if tied:
                 preview['notes']=p['notes']
                 simulated.extend(o for o in p['items'] if o.get('kind')=='text' and o.get('name')!='Setup')
-            conflicts.extend([[i,z] for z in verify_lines(p,preview)])
+            conflicts.extend([[i,z] for z in verify_lines(p,preview,preview_only=True)])
         rows.append(dict(slide=i,claim=p['claim']+('　'+p['topic'] if p.get('topic') and p.get('role')!='cover' and isinstance(p['topic'],str) and p['topic']!=p['claim'] else ''),start_s=start,seconds=p['seconds'],**e))
         start+=p['seconds']
     from meaning import continuity

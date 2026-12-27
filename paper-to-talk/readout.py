@@ -97,4 +97,3 @@ def confirm(spec,cases,claim,notes,log):
             log(field,'comparison_readout','match' if value in text else 'conflict',expected=value,
                 focus=evidence,source=spec['source'],scope=spec['scope'],metric=spec['metric'],
                 unit=spec['unit'],interpretation='Only the linked phrase. Check condition, inference and unit meaning separately.')
-

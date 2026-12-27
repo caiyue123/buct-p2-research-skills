@@ -26,6 +26,11 @@ def review_lines(lines,original=''):
     cuts=set();length=0
     for part in original.splitlines()[:-1]:
         length+=len(clean(part));cuts.add(length)
+    # Keep an ASCII thousands separator distinct from a Chinese phrase boundary.
+    # NFKC applied to the rendered text would otherwise turn both commas into ','.
+    digit_cuts=set()
+    for mark in re.finditer(r'(?<=[0-9])(?:,(?=[\n\v]?[0-9]{3}(?![0-9]))|[.．](?=[\n\v]?[0-9]))',original):
+        digit_cuts.add(len(clean(original[:mark.end()])))
     for i,(a,b) in enumerate(zip(lines,lines[1:]),1):
         if not a or not b:continue
         # Intentional line boundaries (e.g. rows of results) are not automatic wraps.
@@ -33,7 +38,8 @@ def review_lines(lines,original=''):
         if b[0].isdigit() and a[-1].isdigit() and offset in cuts:continue
         reason=None
         # Manual line wrapping by the authoring engine can also separate 6 from 月.
-        if _measure_break(a,b):reason='数值或计量单位断行'
+        if offset in digit_cuts and a.endswith((',','.')) and b[0].isdigit():reason='数字在千位分隔符或小数点后断行'
+        elif _measure_break(a,b):reason='数值或计量单位断行'
         elif re.search(r'\d(?:%|％|‰|°[CF]|℃)?(?:至|到|–|—|~|～)$',a) and re.match(r'^[+−\-]?\d',b):reason='区间端点断行'
         elif re.search(r'\d(?:%|％|‰|°[CF]|℃)?$',a) and re.match(r'^(?:至|到|–|—|~|～)[+−\-]?\d',b):reason='区间端点断行'
         elif a[-1] in LEFT:reason='开括号留在上行'
@@ -105,12 +111,18 @@ def right_edge(segs,box,raw,page_width):
 
 def inspect(folder,audit):
     verdict=dict(matched=0,eligible=0,unmatched=[],flags=[])
-    if not shutil.which('pdftotext'):
-        verdict['notice']='Install Poppler or inspect the PDF line breaks manually.'
-        return verdict
-    xml=subprocess.run(['pdftotext','-bbox-layout',str(folder/'presentation.pdf'),'-'],check=True,
-                       capture_output=True,timeout=35).stdout
-    root=bbox_xml(xml)
+    if shutil.which('pdftotext'):
+        xml=subprocess.run(['pdftotext','-bbox-layout',str(folder/'presentation.pdf'),'-'],check=True,
+                           capture_output=True,timeout=35).stdout
+        root=bbox_xml(xml)
+    else:
+        from slide_guard import local_boxes
+        try:
+            root=local_boxes(folder/'presentation.pdf')
+            verdict['reader']='PyMuPDF'
+        except Exception as e:
+            verdict['notice']='Inspect the PDF line breaks manually. '+str(e)[:170]
+            return verdict
     pages=root.findall('.//{*}page')
     if len(pages)!=len(audit['slides']):raise ValueError('page count mismatch in secondary line review')
     for i,(slide,page) in enumerate(zip(audit['slides'],pages),1):
@@ -179,12 +191,16 @@ def measure_plot(pdf,page,box,spec):
     from PIL import Image,ImageChops
     x,y,w,h=[round(z*216) for z in box]
     if min(x,y)<0 or min(w,h)<200 or w*h>16000000:raise ValueError('inspect the chart bounds')
-    with tempfile.TemporaryDirectory() as td:
-        d=Path(td)/'measure'
-        cmd=['pdftoppm','-png','-singlefile','-r','216','-f',str(page),'-l',str(page),
-             '-x',str(x),'-y',str(y),'-W',str(w),'-H',str(h),str(pdf),str(d)]
-        subprocess.run(cmd,check=True,timeout=50,capture_output=True)
-        with Image.open(d.with_suffix('.png')) as source:im=source.convert('RGB')
+    if not shutil.which('pdftoppm'):
+        from slide_guard import local_pixels
+        im=local_pixels(pdf,page,scale=3,clip=(x/3,y/3,w/3,h/3))
+    else:
+        with tempfile.TemporaryDirectory() as td:
+            d=Path(td)/'measure'
+            cmd=['pdftoppm','-png','-singlefile','-r','216','-f',str(page),'-l',str(page),
+                 '-x',str(x),'-y',str(y),'-W',str(w),'-H',str(h),str(pdf),str(d)]
+            subprocess.run(cmd,check=True,timeout=50,capture_output=True)
+            with Image.open(d.with_suffix('.png')) as source:im=source.convert('RGB')
     def mask(color):
         vals=ImageChops.difference(im,Image.new('RGB',im.size,'#'+color)).split()
         delta=ImageChops.lighter(vals[0],ImageChops.lighter(*vals[1:]))

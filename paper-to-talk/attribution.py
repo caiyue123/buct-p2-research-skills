@@ -47,4 +47,3 @@ def checks(page):
         yield '说清谁被测量、谁被推断，读数是观测量、模型参数还是派生量。'
     if re.search(r'(?:导致|因果|证明|显著|一定|所有场景|首次|首创|causes?|significantly|prov(?:e|es))',text,re.I):
         yield '逐个核查强结论的设计依据、检验或文献范围。缺少支持时用有条件的表述。'
-

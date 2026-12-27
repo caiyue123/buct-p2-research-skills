@@ -165,7 +165,8 @@ class Book:
         headbox=next((r for r in choices if lines(title,r[2]-(.20 if slotted else 0),self.title_pt)
                       *self.title_pt*1.4/72<=r[3]-(.08 if slotted else 0)),None)
         ensure(headbox and (not slotted or all(abs(a-b)<1e-5 for a,b in zip(headbox,self.title_box))),
-               f'check title slot, protected marks and title length at {self.title_pt} pt: {title}')
+               f'check title slot, protected marks and title length at {self.title_pt} pt: {title}. '
+               '正文页标题可先缩成一个短语，把型号和完整结论移到表格或主张中。封面可将长题名分行，保留完整题录。')
 
         def text(r,s,pt,bold=False,color=None,name=None,align='left'):
             style=dict(bold=bold,color=color or self.ink,flush=True,leading=1.09,after=0,align=align)
@@ -197,7 +198,38 @@ class Book:
             footer_text=self.credit(credit,pages)
         areas=clear(self.area,zones+[dict(box=headbox)])
         mode=metadata.get('arrangement',metadata.get('role',''))
-        if getattr(self,"occasion",None):
+        paired=metadata.pop('paired_exhibits',None)
+        companion=metadata.pop('side_figure',None)
+        if companion:
+            ensure(exhibit and not paired and metadata.get('report_layout') and not metadata.get('setup_note'),
+                   'combine an original figure and a small table on a regular result page')
+        if metadata.pop('report_layout',False):
+            from composition import report
+            # If the default frame cannot fit, retry only this page with measured sizes.
+            # Do not touch an explicitly set point size, shorten text or hide the citation.
+            levels=[(self.body_pt,None)]
+            if getattr(self,'adapt_size',False):
+                levels.extend((u,None) for u in (19,18,17) if u<self.body_pt)
+                if exhibit and exhibit.get('kind')=='table' and exhibit.get('table_style',{}).get('pt')==17:
+                    levels.extend([(max(min(self.body_pt,18),17),16),(min(self.body_pt,17),15)])
+            for step,(pt,tablept) in enumerate(levels):
+                if tablept:exhibit['table_style']['pt']=tablept
+                try:
+                    if companion:
+                        from composition import mixed_evidence
+                        figure,panel,parts,footer=mixed_evidence(areas,blocks,pt,footer_text,self.footer_pt,exhibit,companion,self.font)
+                    else:
+                        figure,parts,footer=report(areas,blocks,pt,footer_text,self.footer_pt,exhibit,side,
+                            fraction,mode,self.lang,self.font,[c for _,c in paired] if paired else None,
+                            setup=metadata.get('setup_note',{}).get('text'),
+                            examples=[e['clip_pt'] for e,_ in paired] if paired and len(paired)==3 else None)
+                    if step:
+                        metadata['fit_retry']=dict(body_pt=pt,table_pt=tablept)
+                        print('Review dense slide',len(self.pages)+1,'retry size',metadata['fit_retry'])
+                    break
+                except ValueError as e:
+                    if step==len(levels)-1 or 'No legible layout' not in str(e):raise
+        elif getattr(self,"occasion",None):
             from composition import compose
             figure,parts,footer=compose(areas,blocks,self.body_pt,footer_text,self.footer_pt,exhibit,side,fraction,
                                         mode,self.lang,font=self.font,
@@ -207,6 +239,15 @@ class Book:
         if exhibit:
             ensure('slot' not in exhibit,'for a fixed exhibit slot, edit the plan directly')
             items.append(dict(deepcopy(exhibit),box=figure))
+        if companion:
+            items.append(dict(deepcopy(companion),box=panel))
+        if paired:
+            ensure(len(paired)==len(figure),'layout must retain every comparison panel')
+            for (pic,label),rect in zip(paired,figure):
+                items.append(dict(deepcopy(pic),box=rect,reading=label))
+            if len(paired)==3:
+                from composition import row_guides
+                items.extend(row_guides([p for p,_ in paired],figure,self.accent))
         for rect,s,pt,bold in parts:
             if getattr(self,'occasion',None) and getattr(self,'balance',True):
                 from typeflow import balance

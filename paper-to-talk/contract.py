@@ -27,16 +27,16 @@ def required(spec):
 
 # Each tuple names the measurement, its meaning and the ticket spellings.
 RULES=(
- ("pages","exact","count slides pages slide_count page_count exact_slides exact_pages num_slides required_slides fixed_slide_count"),
- ("pages","max","max_slides max_pages slide_limit page_limit max_slide_count"),
+ ("pages","exact","count slides pages slide_count page_count exact_slides exact_pages num_slides required_slides fixed_slide_count total_slides total_pages exact_slide_count required_slide_count slide_count_exact"),
+ ("pages","max","max_slides max_pages slide_limit page_limit max_slide_count slide_count_max slide_count_limit slide_cap"),
  ("pages","min","min_slides min_pages min_slide_count"),
  ("pages","target","target_slides target_pages"),
- ("duration_seconds","max","seconds_limit time_limit_seconds max_seconds max_duration_seconds duration_limit_seconds"),
+ ("duration_seconds","max","seconds_limit time_limit_seconds max_seconds max_duration_seconds duration_limit_seconds time_budget_seconds max_talk_seconds max_speaking_seconds talk_time_seconds_limit"),
  ("duration_seconds","min","min_seconds min_duration_seconds"),
- ("duration_seconds","exact","exact_seconds fixed_seconds duration_seconds talk_seconds"),
+ ("duration_seconds","exact","exact_seconds fixed_seconds duration_seconds talk_seconds total_seconds presentation_seconds"),
  ("duration_seconds","target","target_seconds target_duration_seconds"),
  ("duration_seconds","max","minutes_limit time_limit_minutes max_minutes max_duration_minutes"),
- ("duration_seconds","exact","duration_minutes"),
+ ("duration_seconds","exact","duration_minutes talk_minutes presentation_minutes"),
  ("duration_seconds","target","target_minutes target_duration_minutes"))
 
 
@@ -52,37 +52,31 @@ def ticket(case_file):
                 artifacts={k:fields[k] for k in ("editable_source","export_artifact") if k in fields},
                 status_rule=status,limits=limits,files={},manual=[],conflicts=[])
     manual=report["manual"]
-    for scope in ("","constraints","requirements","presentation","input","inputs","presentation_requirements"):
-        section=case.get(scope) if scope else case
-        if not isinstance(section,dict):continue
+    from materials import read_sections, tighten
+    for scope,section in read_sections(case_file,case,report):
         prefix=scope+"." if scope else ""
         for key,kind,names in RULES:
             for name in names.split():
-                if name not in section or scope in ("input","inputs") and name in ("pages","slides","count"):continue
+                if name not in section or scope.rsplit(".",1)[-1] in ("input","inputs") and name in ("pages","slides","count"):continue
                 val=section[name]
+                if isinstance(val,dict) and name in ("slide_count","duration_seconds","duration_minutes"):
+                    found=False
+                    for label in ("exact","min","max","target"):
+                        x=val.get(label)
+                        if not re.fullmatch(r"\d+(?:\.\d+)?",str(x)):continue
+                        limits.append([key,label,float(x)*(60 if "minute" in name else 1),prefix+name+"."+label])
+                        found=True
+                    if found:continue
                 if not re.fullmatch(r"\d+(?:\.\d+)?",str(val)):
                     manual.append(prefix+name)
                     continue
                 value=float(val)*(60 if "minute" in name else 1)
                 limits.append([key,kind,value,prefix+name])
         for name in ("audience","target_audience"):
+            if isinstance(section.get(name),dict):
+                section[name]=next((section[name].get(k) for k in ('description','name','level','type') if isinstance(section[name].get(k),str)),None)
             if isinstance(section.get(name),str) and section[name].strip():
                 limits.append(["audience","exact",section[name],prefix+name])
-        for key,names in (("template","template template_file template_path template_pptx"),
-                          ("paper","paper paper_file paper_path paper_pdf")):
-            for name in names.split():
-                v=section.get(name)
-                if isinstance(v,dict):v=v.get("path",v.get("file"))
-                if not isinstance(v,str) or not v:continue
-                path=case_file.parent/v
-                if not path.is_file():
-                    if Path(v).suffix.lower() in (".pptx",".potx",".pdf",".txt",".md"):
-                        report["conflicts"].append("missing "+prefix+name+": "+v)
-                    else:manual.append(prefix+name)
-                    continue
-                entry=dict(file=v,sha256=sha(path))
-                old=report["files"].setdefault(key,entry)
-                if old["sha256"]!=entry["sha256"]:report["conflicts"].append("conflicting "+prefix+name)
     task=case_file.with_name("task.md")
     if task.is_file():
         report["task_sha256"]=sha(task)
@@ -95,14 +89,17 @@ def ticket(case_file):
             limits.append(["pages","exact" if m[1].lower()=="exactly" else "max",int(m[2]),"task.md: "+m[0]])
         for m in re.finditer(r"(?:time limit|talk duration limit|maximum duration)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(minutes?|seconds?|min|s)\b",text,re.I):
             limits.append(["duration_seconds","max",float(m[1])*(60 if m[2].lower().startswith("m") else 1),"task.md: "+m[0]])
-        for m in re.finditer(r"(?:汇报|报告|演讲|讲述|总时长|时间)(?:时间|时长)?\s*(?:上限|限时|不超过|最多|至多)\s*[为：:]?\s*(\d+(?:\.\d+)?)\s*(分钟|秒)",text):
+        for m in re.finditer(r"(?:汇报|报告|演讲|讲述|主讲|总时长|时间)(?:时间|时长)?\s*(?:上限|限时|不超过|最多|至多)\s*[为：:]?\s*(\d+(?:\.\d+)?)\s*(分钟|秒)",text):
+            if re.search(r"(?:每|单|一)页.{0,8}$",text[max(0,m.start()-10):m.start()]):continue
             limits.append(["duration_seconds","max",float(m[1])*(60 if m[2]=="分钟" else 1),"task.md: "+m[0]])
         for m in re.finditer(r"(?:^|[。\n])\s*(?:受众|听众|audience)\s*[:：]\s*([^。\n；;]+)",text,re.I):
-            limits.append(["audience","exact",m[1].strip(),"task.md: "+m[0]])
+            audience=re.split(r'\.\s+(?=(?:Exactly|At most|Prepare|Use|Include|Main|Total|Deliver|Keep|The |A |Please|Write|Produce|Your |[0-9]+\s+slides)\b)',m[1].strip(),maxsplit=1,flags=re.I)[0].strip()
+            limits.append(["audience","exact",audience,"task.md: "+audience])
+    tighten(report,spec)
     for i,(key,kind,value,src) in enumerate(limits):
         for k,t,v,s in limits[:i]:
             if k!=key or "target" in (t,kind):continue
-            if (kind==t and value!=v or kind in ("min","exact") and t in ("max","exact") and value>v
+            if (kind==t=="exact" and value!=v or kind in ("min","exact") and t in ("max","exact") and value>v
                     or kind in ("max","exact") and t in ("min","exact") and value<v):
                 report["conflicts"].append(f"{src} ({value}) conflicts with {s} ({v})")
     return report

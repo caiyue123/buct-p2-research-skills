@@ -5,7 +5,7 @@ from pptx import Presentation
 from pptx.enum.shapes import PP_PLACEHOLDER as PH
 from deck import box, ensure
 from slide_guard import protected
-from palette import background
+from palette import background,swatches,markings
 from pageflow import clear, lines, label_lines, measure, table_height, paragraphs, arrange
 
 def frames(template,master=0):
@@ -13,6 +13,7 @@ def frames(template,master=0):
     p=Presentation(str(template))
     W,H=p.slide_width.inches,p.slide_height.inches
     result=[]
+    theme=swatches(p.slide_masters[master])
     for i,layout in enumerate(p.slide_masters[master].slide_layouts):
         slide=p.slides.add_slide(layout)
         slots=[(s.placeholder_format.idx,box(s)) for s in slide.placeholders
@@ -53,8 +54,69 @@ def frames(template,master=0):
         if len(list(slide.placeholders))>3:score-=.1
         result.append(dict(layout=i,name=layout.name,title_slot=slot,title_box=head,area=area,safe=safe[0],
                            bands=bands,title_pt=pts,body_pt=21 if W>=12 else 18,footer_pt=11,
-                           background=background(layout),check_background=risky or not background(layout),score=round(score,4)))
+                           theme_colors=theme,mark_colors=markings(layout),background=background(layout),check_background=risky or not background(layout),score=round(score,4)))
+        from palette import bands as get_bands,stripes
+        strips=get_bands(layout,H)
+        if strips:
+            result[-1]['strips']=strips
+            # Require a safe span at the top, clear of inherited marks.
+            stripe_base=dict(result[-1])
+            stripes(result[-1],H)
+            if result[-1].get('header_fill'):
+                r=result[-1]['title_box']
+                free=clear(r,zones)
+                if not free or any(abs(u-v)>.001 for u,v in zip(free[0],r)):
+                    result[-1]=stripe_base
     return sorted(result,key=lambda r:-r['score'])
+
+def cover_bands(frame,items,size,font):
+    """Place text within measured constant-color bands of a cover layout if all four items fit."""
+    from palette import choose,contrast
+    x,y,w,h=frame['safe']
+    W,H=size
+    bars=[(max(t,y),min(b,y+h),c) for t,b,c in frame['strips'] if min(b,y+h)-max(t,y)>.35]
+    middle=[v for v in bars if v[1]-v[0]>.25*H and v[0]<H*.6 and v[0]>H*.05]
+    if not middle:return False
+    keys={o.get('name'):o for o in items}
+    for t,b,c in sorted(middle,key=lambda z:-(z[1]-z[0])):
+        under=[v for v in bars if v[0]>=b and v[1]-v[0]>.8]
+        foot=[v for v in bars if v[0]>=b]
+        if not under or not foot:continue
+        title=keys['Title']
+        sub=keys.get('Subtitle')
+        author=keys['Attribution']
+        credit=keys['citation']
+        at,ab,ac=under[0]
+        ct,cb,cc=foot[-1]
+        if at==ct:
+            ct=cb-.47
+            ab=ct-.04
+        def height(obj,pt):
+            if obj is None:return 0
+            text=obj['text']
+            return max(lines(text,w*.97,pt),sum(max(1,math.ceil(value_width(z,obj.get('style',{}).get('font',font))*pt/(w*69))) for z in text.splitlines()))*pt*1.49/72
+        ah=height(author,author['pt'])
+        ch=height(credit,credit['pt'])
+        if ah>ab-at-.05 or ch>cb-ct-.03:continue
+        for shrink in range(13):
+            tp=max(25,title['pt']-shrink)
+            sp=max(15,sub['pt']-math.ceil(shrink*.55)) if sub else 0
+            th,sh=height(title,tp),height(sub,sp)
+            gap=.075 if sub else 0
+            if th+gap+sh<b-t-.16:break
+        else:continue
+        def position(obj,top,height,pt,fill,preferred):
+            obj.update(box=[x,top,w,height],pt=pt)
+            obj['style'].update(align='center',color=choose(fill,preferred,'FFFFFF','102D42'))
+        ty=t+(b-t-th-sh-gap)/2
+        position(title,ty,th,tp,c,'FFFFFF' if contrast(c,'FFFFFF')>4.5 else '102D42')
+        if sub:position(sub,ty+th+gap,sh,sp,c,'FFDF99' if contrast(c,'FFFFFF')>4.5 else '254B73')
+        position(author,at+(ab-at-ah)/2,ah,author['pt'],ac,'102D42')
+        position(credit,ct+(cb-ct-ch)/2,ch,credit['pt'],cc,'345264')
+        return True
+    print('Check cover against background. Shorten subtitle or assign explicit boxes within desk/layouts.json strips.')
+    return False
+
 
 def cell_widths(table):
     """Readable natural widths, preserving numeric columns and labels."""
@@ -62,8 +124,35 @@ def cell_widths(table):
     if st.get('widths'):return
     pt=st.get('pt',16)
     def length(s):return max(map(measure,str(s).split('\n')))
-    st['widths']=[round(.25+max(length(col[0])*.88,max(map(length,col[1:]),default=0))*pt/69,3)
+    def head(s):
+        s=str(s)
+        # A short CJK header can lose just the closing parenthesis or unit on export.
+        if re.search(r'[\u3400-\u9fff]',s) and length(s)<=13 and s.endswith(('）',')',']','%','％')):
+            return length(s)+.47*s.count('%')+.18
+        return length(s)*.88
+    st['widths']=[round(.25+max(head(col[0]),max(map(length,col[1:]),default=0))*pt/69,3)
                   for col in zip(*table['rows'])]
+
+def wrap_cost(table,width):
+    """A two-line caption is fine. Prefer another split to a broken short name or stranded CJK character."""
+    st=table.get('table_style',{})
+    weights=st.get('widths')
+    if not weights:return 0.
+    pt=st.get('pt',16)
+    cost=0.
+    for j,(wt,col) in enumerate(zip(weights,zip(*table['rows']))):
+        room=(width*wt/sum(weights)-.20)*70/pt
+        if room<=0:return .42
+        for i,v in enumerate(col):
+            s=str(v)
+            if '\n'in s or not re.search(r'[\u3400-\u9fff]',s):continue
+            n=measure(s)
+            if n<=room:continue
+            if j==0 and n<=7:cost+=.14
+            elif n-room<=1.9:cost+=.055
+            elif not i and n<=8:cost+=.035
+    return min(.42,cost)
+
 
 def value_width(text,font=None):
     """Reserve a second metric estimate for bold font substitution on another machine."""
@@ -117,10 +206,42 @@ def measures(blocks,rect,pt,font=None):
         left+=row+gap
     return out
 
+def readings(blocks,rect,pt,font=None):
+    """Align the label, the reported value and its interpretation in separate native text areas."""
+    x,y,w,h=rect
+    if not 2<=len(blocks)<=3 or any(not a or b.count('\n')!=1 for a,b in blocks):return
+    values=[b.split('\n',1)for a,b in blocks]
+    for rows in (1,2):
+        cap=rows*pt*1.53/72
+        gap=.09
+        parts=measures(values,[x,y+cap+gap,w,h-cap-gap],pt,font)
+        if not parts:continue
+        result=[]
+        for i,(label,_) in enumerate(blocks):
+            big,explain=parts[2*i:2*i+2]
+            left,top,width,_=big[0]
+            if max(lines(label,width,pt),math.ceil(value_width(label,font)*pt/(width*67)))>rows:break
+            if lines(explain[1],width,pt)>5:break
+            result.extend([([left,top-gap-cap,width,cap],label,pt,True),big,explain])
+        else:return result
+
 def spread(blocks,rect,pt,role):
     """Compare two mechanisms in parallel, or a conclusion with its grounds beneath."""
     x,y,w,h=rect
     if len(blocks) not in (2,3) or w<7:return
+    if role=='contrast' and len(blocks)==3 and all(a and b for a,b in blocks):
+        # Two results first, then a common interpretation or calculation.
+        label,body=blocks[-1]
+        hp=pt+2
+        hdr=label_lines(label,w,hp)*hp*1.5/72
+        bh=lines(body,w-.1,pt)*pt*1.52/72
+        gap=.18
+        available=h-hdr-bh-gap-.10
+        if available<1.15:return
+        above=spread(blocks[:2],[x,y,w,available],pt,'contrast')
+        if not above:return
+        yy=y+available+gap
+        return above+[([x,yy,w,hdr],label,hp,True),([x,yy+hdr+.10,w,bh],body,pt,False)]
     base=0
     intro=[]
     if len(blocks)==3:
@@ -221,6 +342,315 @@ def sequence(areas,blocks,pt,footer,fpt,item,font):
             return [left,top,width,height],entries,foot
     raise ValueError('Panel captions need room. Shorten them, split the figure or use regular prose.')
 
+def add_numbers(book,mode):
+    """The number uses only the unused end of a known footer. Respect active master fields and manual numbering."""
+    from presave import page_marker
+    from deck import load
+    if not mode:return
+    n=len(book.pages)
+    spec=load(book.desk/'scan'/'index.json')
+    auto={(x['master'],x['layout']) for x in spec['layouts'] if x.get('auto_numbers')}
+    if mode=='auto':
+        brief=Path(book.case_file).with_name('task.md')
+        if brief.exists() and re.search(r'(?i)(?:无|不要|禁用|禁止|不加|去掉|不显示|不得|隐藏|取消|不需要|省略|不添加|不含).{0,6}页码|(?:omit|without|no|remove)\s+(?:slide|page)\s+number',brief.read_text('utf-8-sig')):return
+    candidates=[]
+    for i,page in enumerate(book.pages,1):
+        if i==1 and mode=='auto' and (n==1 or page.get('role')=='cover'):continue
+        if (page.get('master',0),page['layout']) in auto:continue
+        if any(page_marker(o,i,n) or o.get('name')=='page_number' for o in page['items']):continue
+        foot=next((o for o in page['items'] if o.get('name')=='citation'),None)
+        if not foot or 'box' not in foot:return
+        x,y,w,h=foot['box']
+        pt=foot['pt']
+        s=f'{i} / {n}'
+        room=max(.72,measure(s)*pt/60+.14)
+        available=w-room-.18
+        # If any footer is full, prefer complete citations throughout.
+        if (available<1 or pt*1.42/72>h+.005
+          or max(value_width(t,book.font) for t in foot['text'].split('\n'))*pt>available*66):
+            print('Footer occupied on slide',i,'retaining full citations. Shorten credits or number manually.')
+            return
+        style=dict(foot['style'],align='right',bold=True,leading=1.0,flush=True)
+        marker=dict(kind='text',box=[x+w-room,y,room,h],name='page_number',text=s,pt=pt,style=style)
+        candidates.append((page,foot,available,marker))
+    for page,foot,width,marker in candidates:
+        foot['box']=[*foot['box'][:2],width,foot['box'][3]]
+        page['items'].append(marker)
+
+def mixed_evidence(areas,blocks,pt,footer,fpt,table,photo,font):
+    """A single comparison can depend on both a curve and a native table.
+    Search figure/table partitions without scaling either axis independently."""
+    ensure(table['kind']=='table' and photo['kind']=='paper_figure','use one original figure and one editable table')
+    statement=blocks[0][1];details=blocks[1:]
+    a,b=photo['clip_pt'][2:];aspect=a/b
+    cell_widths(table)
+    st=table['table_style'];weights=st['widths']
+    rows=table['rows'];sz=st.get('pt',17)
+    def needed(width):
+        goal=table_height(table,width)
+        if not math.isfinite(goal):return goal
+        for i,wt in enumerate(weights):
+            room=width*wt/sum(weights)-.135
+            if room<=0:return math.inf
+            for row in rows[1:]:
+                s=str(row[i])
+                if i and re.fullmatch(r'[\s.,−+\-±%\d]+',s) and value_width(s)*sz/72>room:return math.inf
+        return goal
+    best=None
+    for x,y,w,h in areas[:8]:
+        fh=max(.30,lines(footer,w,fpt)*fpt*1.51/72)
+        foot=[x,y+h-fh,w,fh]
+        for size in (pt+2,pt):
+            n=label_lines(statement,w-.13,size)
+            if n>2:continue
+            sh=n*size*1.51/72
+            ht=h-fh-sh-.35
+            if ht<2.4:continue
+            lead=([x,y+h-fh-.15-sh,w,sh],statement,size,True)
+            gap=min(.36,w*.035)
+            for r in range(34,67,2):
+                left=(w-gap)*r/100;right=w-gap-left
+                if left<2.75 or right<3.35:continue
+                t=needed(right)
+                if t>ht:continue
+                th=min(ht,max(t*1.05,min(len(rows)*.59,ht*.67)))
+                img_h=min(left/aspect,ht)
+                if img_h<1.6 or img_h*aspect<2.35:continue
+                x2=x+left+gap
+                text=[]
+                if details:
+                    th=min(th,ht-.69)
+                    if th<t:continue
+                    text=paragraphs(details,[x2,y+th+.21,right,ht-th-.21],pt,'stack')
+                    if not text:text=paragraphs(details,[x2,y+th+.19,right,ht-th-.19],pt,'inline')
+                    if not text:continue
+                    ty=y
+                else:ty=y+(ht-th)*.43
+                # Keep source plot as large as possible. Penalize wasted horizontal space.
+                score=(img_h**2*aspect+.45*right*th)/(w*ht)-.2*(left-img_h*aspect)/w
+                score+=.02*int(size>pt)
+                if best is None or score>best[0]:
+                    best=score,[x2,ty,right,th],[x,y,left,ht],text+[lead],foot
+            if aspect>1.85 and not details and needed(w)<ht-1.73:
+                th=max(needed(w),min(.53*len(rows),ht*.44))
+                vh=ht-th-.18
+                ih=min(w/aspect,vh)
+                if ih>=1.62:
+                    score=(ih**2*aspect+.41*w*th)/(w*ht)
+                    if best is None or score>best[0]:
+                        best=score,[x,y+vh+.18,w,th],[x,y,w,vh],[lead],foot
+    if best:return best[1:]
+    raise ValueError('No legible layout for the paired figure + table. Keep 2 or 3 rows, short column names, one short detail, or split this page.')
+
+def row_guides(pictures,frames,color):
+    """Two unobtrusive editable ticks outside a full figure. Never mark unrelated panels."""
+    if len(pictures)!=3 or len(frames)!=3:return []
+    if not all(p.get('kind')=='paper_figure'and p.get('clip_pt')and not p.get('fit_clear')for p in pictures):return []
+    if not all(pictures[0].get(k)and all(p.get(k)==pictures[0][k]for p in pictures)for k in ('figure_id','page','file')):return []
+    source=[p['clip_pt']for p in pictures]
+    x,y,w,h=source[2]
+    fx,fy,fw,fh=frames[2]
+    if abs(fw*h/(fh*w)-1)>.001:return []
+    if any(fx-a-c<.26 for a,b,c,d in frames[:2]):return []
+    if source[0][1]+source[0][3]>=source[1][1]:return []
+    if any(abs(source[0][k]-source[1][k])>.25 for k in [0,2]):return []
+    markers=[]
+    for n,(u,v,a,b) in enumerate(source[:2],1):
+        if not(x<=u and y<=v and u+a<=x+w and v+b<=y+h and a>=w*.23 and b<=h*.12 and a/b>=5):return []
+        middle=fy+(v+b/2-y)*fh/h
+        if not fy+.035<middle<fy+fh-.035:return []
+        if markers and middle-markers[0]['box'][1]<.16:return []
+        markers.append(dict(kind='row_guide',name='Detail '+str(n)+' row',color=color,
+                            box=[fx-.224,middle-.012,.184,.024],source_position=[pictures[2]['page'],v+b/2]))
+    return markers
+
+
+def long_strips(rect,frames,labels,pt):
+    """Two horizontal details with their captions above, one full reference at right.
+    Keep a common scale for the details. Retain the original extents, including the zero line."""
+    ratios=[w/h for _,_,w,h in frames]
+    if min(ratios[:2])<3 or max(ratios[:2])<5 or max(ratios[:2])>44:return
+    if max(f[2]for f in frames[:2])>1.6*min(f[2]for f in frames[:2]):return
+    x,y,w,h=rect
+    best=None;gap=min(.34,w*.03)
+    for share in (.58,.56,.60,.62,.64,.66,.68,.54,.52):
+        left=(w-gap)*share
+        right=w-gap-left
+        if left<4.35 or right<2.72:continue
+        widths=(left,left,right)
+        lines=[label_lines(s,width-.22,pt)for s,width in zip(labels,widths)]
+        if max(lines)>3:continue
+        caps=[k*pt*1.54/72 for k in lines]
+        rh=min(h-caps[2]-.1,right/ratios[2])
+        rw=rh*ratios[2]
+        if min(rh,rw)<2.08:continue
+        space=h-caps[0]-caps[1]-.54
+        scale=min(left/max(f[2] for f in frames[:2]),space/sum(f[3]for f in frames[:2]))
+        if scale*min(f[3]for f in frames[:2])<.18 or scale*min(f[2]for f in frames[:2])<3.66:continue
+        views=[];parts=[]
+        extra=space-scale*sum(f[3]for f in frames[:2])
+        cursor=y+.26*extra
+        for j,(_,_,fw,fh) in enumerate(frames[:2]):
+            parts.append(([x,cursor,left,caps[j]],labels[j],pt,False))
+            cursor+=caps[j]+.105
+            views.append([x+(left-scale*fw)/2,cursor,scale*fw,scale*fh])
+            cursor+=scale*fh+.33+.48*extra
+        top=y+(h-rh-caps[2]-.1)*.5
+        views.append([x+left+gap+(right-rw)/2,top,rw,rh])
+        parts.append(([x+left+gap,top+rh+.1,right,caps[2]],labels[2],pt,False))
+        score=scale*max(f[2]for f in frames[:2])+.93*rw-.55*sum(caps)
+        if best is None or score>best[0]:best=score,views,parts
+    if best:return best[1:]
+
+
+def compare_panels(rect,frames,labels,pt):
+    """Two labelled examples at left and one reference panel at right.
+    Preserve three separate native crops. Choose the most legible fit after containment."""
+    x,y,w,h=rect
+    ratios=[f[2]/f[3] for f in frames]
+    gap=min(.33,w*.03)
+    hh=(h-.21)/2
+    if hh<1.22:return
+    best=None
+    for share in (.5,.53,.56,.58,.47,.44):
+        left=(w-gap)*share
+        right=w-left-gap
+        if min(left,right)<2.7:continue
+        lines_below=label_lines(labels[2],right-.15,pt)
+        if lines_below>3:continue
+        cap=lines_below*pt*1.52/72
+        rh=h-cap-.12
+        if rh<1.8:continue
+        big_h=min(rh,right/ratios[2])
+        big_w=big_h*ratios[2]
+        if min(big_h,big_w)<1.8:continue
+        for frac in (.61,.57,.65,.53,.69,.72,.47,.70,.68,.67,.63,.59):
+            fw=(left-.14)*frac
+            tw=left-fw-.14
+            # A full-width blank after a short figure number separates the key
+            # from its explanation. Keep the complete reference on one line.
+            texts=[];heights=[]
+            for s in labels[:2]:
+                name,sep,body=s.partition('　')
+                if sep and 0<len(name)<=16 and body and re.search(r'[0-9A-Z]',name):
+                    if label_lines(name,tw-.07,pt)>1:break
+                    s=name+'\n'+body
+                    count=1+label_lines(body,tw-.13,pt)
+                    # PowerPoint can hang punctuation beyond a tight right edge.
+                    if measure(body)<=7 and measure(body)*pt/72+.11>tw:break
+                else:count=label_lines(s,tw-.15,pt)
+                heights.append(count*pt*1.55/72)
+                texts.append(s)
+            if len(heights)<2:continue
+            if max(heights)>hh or tw<1.22:continue
+            views=[];parts=[];areas=[]
+            for j,r in enumerate(ratios[:2]):
+                row=y+(hh+.21)*j
+                ih=min(hh,fw/r)
+                iw=ih*r
+                if min(ih,iw)<1.15:break
+                areas.append(ih*iw)
+                views.append([x+(fw-iw)*.5,row+(hh-ih)*.5,iw,ih])
+                parts.append(([x+fw+.14,row+(hh-heights[j])*.5,tw,heights[j]],texts[j],pt,False))
+            if len(areas)!=2:continue
+            # Compare effective image areas. Do not sacrifice either example for unused room.
+            score=(min(areas)*2+big_h*big_w)/(w*h)-.045*sum(heights)/hh
+            if best and best[0]>=score:continue
+            by=y+(rh-big_h)*.48
+            views.append([x+left+gap+(right-big_w)*.5,by,big_w,big_h])
+            parts.append(([x+left+gap,by+big_h+.12,right,cap],labels[2],pt,False))
+            best=score,views,parts
+    if best:return best[1:]
+    return long_strips(rect,frames,labels,pt)
+
+def report(areas,blocks,pt,footer,fpt,item,side,fraction,role,lang,font=None,pair=None,setup=None,examples=None):
+    """One authored sentence set apart from discussion. Keep the image, table or method central."""
+    if setup:
+        # Set the scope before an exhibit, preserving the original source and bottom baseline.
+        for x,y,w,h in areas[:8]:
+            rows=label_lines(setup,w-.15,pt)
+            if rows>2:continue
+            height=rows*pt*1.52/72
+            if h-height<2.0:continue
+            try:
+                figure,parts,foot=report([[x,y+height+.12,w,h-height-.12]],blocks,pt,footer,fpt,item,
+                                         side,fraction,role,lang,font,pair,examples=examples)
+            except ValueError:continue
+            return figure,parts+[([x,y,w,height],setup,pt,False)],foot
+        raise ValueError('Shorten setup or reduce the other material on this slide. Keep the study condition in view.')
+    statement=blocks[0][1]
+    body=blocks[1:]
+    ensure(statement.strip(),'write the main sentence')
+    if not body and not item and not pair:
+        raise ValueError('Give a reason, a comparison, or the limits of this claim in detail=')
+    if item and item['kind']=='table' and item.get('table_style'):cell_widths(item)
+    for x,y,w,h in areas[:8]:
+        fh=max(.29,lines(footer,w,fpt)*fpt*1.51/72)
+        foot=[x,y+h-fh,w,fh]
+        usable=h-fh-.16
+        if usable<1.15:continue
+        below=role in ('result','evidence','contrast') and (item or pair or role=='contrast' and len(body)==3)
+        for size in (pt+3,pt+1,pt):
+            rows=label_lines(statement,w-.13,size)
+            if rows>2:continue
+            lead=rows*size*1.51/72
+            rest=usable-lead-.15
+            if rest<1.05:continue
+            top=y if below else y+lead+.15
+            claim=([x,y+usable-lead if below else y,w,lead],statement,size,True)
+            if pair and len(pair)==3:
+                ensure(examples and len(examples)==3,'supply each original region')
+                choice=compare_panels([x,top,w,rest],examples,pair,pt)
+                if choice:
+                    views,parts=choice
+                    return views,parts+[claim],foot
+                continue
+            if pair:
+                ensure(len(pair)==2,'use a pair of captions')
+                gap=min(.34,w*.035)
+                cw=(w-gap)/2
+                for cpt in (pt,pt-1,max(15,pt-2)):
+                    cap=max(label_lines(c,cw,cpt) for c in pair)*cpt*1.53/72
+                    vh=rest-cap-.11
+                    if vh<1.85:continue
+                    views=[[x+i*(cw+gap),top,cw,vh] for i in (0,1)]
+                    parts=[([r[0],top+vh+.11,cw,cap],t,cpt,False) for t,r in zip(pair,views)]
+                    return views,parts+[claim],foot
+                continue
+            if not body:
+                if item['kind']=='table':
+                    needed=table_height(item,w)
+                    if needed>rest:continue
+                    ht=min(rest,max(needed*1.12,len(item['rows'])*.66))
+                    fig=[x,top+(rest-ht)*.41,w,ht]
+                else:fig=[x,top,w,rest]
+                return fig,[claim],foot
+            if role=='readings':
+                ensure(not item,'separate a reading comparison from an exhibit')
+                parts=readings(body,[x,top,w,rest],pt,font)
+                if parts:return None,[claim]+parts,foot
+                continue
+            if not item:
+                if role in ('method','protocol') and len(body)>=3:mode='protocol'
+                elif len(body)==2:mode='contrast'
+                else:mode=role
+            else:mode=role
+            # Compose a second reading region, returning its true footer to the original baseline.
+            try:
+                fig,parts,_=compose([[x,top,w,rest+fh+.15]],body,pt,footer,fpt,item,
+                                    side,fraction,mode,lang,font)
+                if any(r[1]+r[3]>top+rest+.02 for r,*_ in parts):continue
+                if fig and fig[1]+fig[3]>top+rest+.02:continue
+            except ValueError:continue
+            return fig,(parts+[claim] if below else [claim]+parts),foot
+    if role=='readings':raise ValueError('No legible layout for readings. Shorten each label and explanation, or use - label | value and explanation.')
+    if pair and len(pair)==3:raise ValueError('No legible layout for three regions. Shorten the captions, keep two figures, or move one to a separate slide.')
+    if pair:raise ValueError('Shorten the pair captions or show the panels separately.')
+    # Preserve every phrase and every exhibit. A narrow master may require inline emphasis.
+    fig,parts,footer=compose(areas,blocks,pt,footer,fpt,item,side,fraction,role,lang,font)
+    return fig,[(r,s,z,b or s==statement) for r,s,z,b in parts],footer
+
+
 def compose(areas,blocks,pt,footer,fpt,item,side,fraction,role,lang,font=None,setup=None):
     """Pick the largest usable image after containment, not the largest empty frame."""
     if setup:
@@ -254,11 +684,15 @@ def compose(areas,blocks,pt,footer,fpt,item,side,fraction,role,lang,font=None,se
                 foot=[x,y+h-fh,w,fh]
                 h-=fh+.13
                 if min(w,h)<2.55:continue
-                for r in (fraction,fraction-.03,fraction-.06):
-                    if r<.52:continue
+                # A single extra line in either caption must not silently halve a wide image.
+                # Keep both captions on one baseline. Allow a single point of relief for long labels.
+                sizes=(pt,pt-1) if pt>=19 else (pt,)
+                for r in (fraction,fraction-.03,fraction-.06,.52):
+                    if r<.52 or r>fraction:continue
                     eh=h*r
-                    trial=spread(blocks,[x,y+eh+.17,w,h-eh-.17],pt,'contrast')
-                    if trial:return [x,y,w,eh],trial,foot
+                    for cap_pt in sizes:
+                        trial=spread(blocks,[x,y+eh+.17,w,h-eh-.17],cap_pt,'contrast')
+                        if trial:return [x,y,w,eh],trial,foot
         return arrange(areas,blocks,pt,footer,fpt,item,side,fraction)
     best=None
     for x,y,w,h in areas[:8]:
@@ -306,11 +740,12 @@ def compose(areas,blocks,pt,footer,fpt,item,side,fraction,role,lang,font=None,se
                     need=table_height(item,vw)
                     if need>vh:continue
                     # A two-row table should never be stretched to fill the whole slide.
-                    ideal=min(h*.65,max(need*1.22,len(item['rows'])*.62))
+                    ideal=max(need,min(h*.65,max(need*1.22,len(item['rows'])*.62)))
                     if side0=='left' and vh>ideal:
                         view[1]+=(vh-ideal)*.34
                         view[3]=vh=ideal
                     score=.55*vw/w+.36*min(1,vh/ideal)-.6*abs(vh-ideal)/h
+                    score-=wrap_cost(item,vw)
                     if w>12 and len(item['rows'][0])<=3 and side0=='left':score+=.29-1.45*abs(r-.58)
                 else:
                     if vw<max(4,.68*len(item['categories'])) or vh<2.4:continue

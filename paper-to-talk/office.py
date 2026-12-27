@@ -6,6 +6,7 @@ from deck import load,save,ensure,sha
 # Never insert a document path or paper text into a command. Open without a window, read-only.
 SCRIPT=r"""
 $ErrorActionPreference='Stop'
+[Console]::OutputEncoding=[Text.Encoding]::UTF8
 $dir=$env:PAPER_TALK_TEMP
 $src=$env:PAPER_TALK_PPTX
 $pdf=Join-Path $dir 'presentation.pdf'
@@ -14,9 +15,17 @@ $held=$false
 try {
     try {$held=$lock.WaitOne(60000)} catch [Threading.AbandonedMutexException] {$held=$true}
     if(-not $held){throw 'PowerPoint export busy'}
-    $app=New-Object -ComObject PowerPoint.Application
+    $app=[Activator]::CreateInstance([Type]::GetTypeFromProgID('PowerPoint.Application'))
+    $docs=$null
     try {
-        $file=$app.Presentations.Open($src,-1,0,0)
+        if($PSVersionTable.PSVersion.Major -le 5) {
+            $docs=$app.GetType().InvokeMember('Presentations',[Reflection.BindingFlags]::GetProperty,$null,$app,$null)
+            $ver=$app.GetType().InvokeMember('Version',[Reflection.BindingFlags]::GetProperty,$null,$app,$null)
+        } else {
+            $docs=$app.Presentations
+            $ver=$app.Version
+        }
+        $file=$docs.Open($src,-1,0,0)
         try {
             $count=$file.Slides.Count
             $fonts=@($file.Fonts | ForEach-Object {$_.Name} | Sort-Object -Unique)
@@ -33,13 +42,14 @@ try {
                     }
                 }
             }
-            [ordered]@{version=$app.Version;pages=$count;fonts=$fonts;review=$flags} |
+            [ordered]@{version=$ver;shell=$PSVersionTable.PSVersion.ToString();pages=$count;fonts=$fonts;review=$flags} |
               ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 -LiteralPath (Join-Path $dir 'bounds.json')
         } finally {
             $file.Close()
             [void][Runtime.InteropServices.Marshal]::ReleaseComObject($file)
         }
     } finally {
+        if($null -ne $docs){[void][Runtime.InteropServices.Marshal]::ReleaseComObject($docs)}
         [void][Runtime.InteropServices.Marshal]::ReleaseComObject($app)
     }
 } finally {
@@ -69,4 +79,3 @@ def windows(folder):
         shutil.copyfile(pdf,folder/pdf.name)
         save(folder/'bounds.json',b)
         save(folder/'export-link.json',dict(pptx_sha256=old,pdf_sha256=sha(pdf),renderer='PowerPoint',renderer_version=b['version']))
-

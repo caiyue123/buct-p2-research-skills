@@ -36,10 +36,11 @@ def em(c,name,bold):
 
 START=set('。，、：；！？”’）】」』》‰%％°℃）,.!?:;)]}±−–—~～×÷/·')
 END=set('“‘（【「『《([{±−–—~～×÷/·')
+GROUPED=re.compile(r'(?<![0-9])[0-9]{1,3}(?:,[0-9]{3})+(?![0-9])')
 RUN=re.compile(r'[A-Za-z0-9_]+(?:[./+\-][A-Za-z0-9_]+)*')
 NUM=re.compile(r'(?:[+−\-]?\d+(?:\.\d+)?)(?:\s*(?:±|–|—|~|～|至|到|×|/|:|∶|−|-)\s*[+−\-]?\d+(?:\.\d+)?)*(?:\s*(?:个百分点|[A-Za-zμµπΩ℃°％%‰⊙⊕☉⨁²³⁻¹⁰⁺·/]+|米每秒|厘米|毫米|微米|千米|毫秒|千克|毫升|分钟|小时|个月|人次|[例次对名倍卡秒天张只个年月日时米岁组项种点行档台]))?')
 # Protect groups that would be confusing if split, including their spaces.
-TERM=re.compile(r'(?:图|表|式|第|每)\s*(?:[A-Za-z]|[0-9.]+[a-z]?|[一二三四五六七八九十两]+)[项行列组次个页张档种]?|[A-Za-zπ]+\s+[A-Za-z]+(?:\s+[a-z]\b)?|[（(][^()（）\n]{1,8}[）)]|百分点|标准差|置信区间|均方根|不确定度|平均值|平均|面对|参与|输入|输出|连续|显著性|显著|纳入|对象|设定|干预|计算|收集|上限|下限|有效|随机|评估|采集|范围内|最大值|最小值|数据|结果|实验|方法|模型|推断|训练|测试|假设|样本|变化|变量|比值|测量|信号|描述|读数|系数|范围|统计|差异|偏差|原因|效果|过程|误差|比例|对照|参照|不同|能够|可以|符合|指标|周期|频率|强度|速度|温度|密度|水平|决定|容易|不能|比较|可能|解释|需要|只有|这个|用于|（[^）]{1,10}）')
+TERM=re.compile(r'(?:图|表|式|第|每)\s*(?:[A-Za-z]|[0-9.]+[a-z]?|[一二三四五六七八九十两]+)[项行列组次个页张档种]?|[A-Za-zπ]+\s+[A-Za-z]+(?:\s+[a-z]\b)?|[（(][^()（）\n]{1,8}[）)]|百分点|标准差|置信区间|均方根|不确定度|平均值|平均|面对|参与|输入|输出|连续|显著性|显著|纳入|对象|设定|干预|计算|收集|上限|下限|有效|随机|评估|采集|范围内|最大值|最小值|数据|结果|实验|方法|模型|观测|计算值|估计|研究|分析|检验|讨论|图例|附录|区间|测定|单位|大小|推断|训练|测试|假设|样本|变化|变量|比值|测量|信号|描述|读数|系数|范围|统计|差异|偏差|原因|效果|过程|误差|比例|对照|参照|不同|能够|可以|符合|指标|周期|频率|强度|速度|温度|密度|水平|决定|容易|不能|比较|可能|解释|需要|只有|这个|用于|（[^）]{1,10}）')
 RANGE=re.compile(r'[+−\-]?\d+(?:\.\d+)?\s*(?:%|％|‰|°[CF]|℃|[µμkm]?m|kg|s)?\s*(?:至|到|–|—|~|～|\bto\b)\s*[+−\-]?\d+(?:\.\d+)?\s*(?:%|％|‰|°[CF]|℃|[µμkm]?m|kg|s)?',re.I)
 def stops(text,protected=()):
     avoid=set()
@@ -49,14 +50,14 @@ def stops(text,protected=()):
         while start>=0:
             avoid.update(range(start+1,start+len(term)))
             start=text.find(term,start+1)
-    for p in (RUN,NUM,TERM,RANGE):
+    for p in (RUN,NUM,GROUPED,TERM,RANGE):
         for m in p.finditer(text):avoid.update(range(m.start()+1,m.end()))
     for i in range(1,len(text)):
         if i in avoid or text[i-1].isspace():continue
         a,b=text[:i].rstrip(),text[i:].lstrip()
         if not a or not b or b[0] in START or a[-1] in END or unicodedata.combining(b[0]):continue
         if b[0] in '的了着过吗呢' and a[-1] not in '。！？”':continue
-        cost=0 if a[-1] in '。？！；' else .034 if a[-1] in '，：' else .16 if a[-1]=='、' else .18 if b.startswith(
+        cost=0 if a[-1] in '。？！；' else .034 if a[-1] in '，：' else .16 if a[-1] in '、）)】》”' else .18 if b.startswith(
             ('只','再','仍','并','更','也','则','但','因此','需要','无法','可以','能够','不','与','和','为','以','在','对','比','从','用','由','将','每','这一','其中','如果','因为','难以','容易','均','都','该','约为','可能','属于','接近')) else .375
         if a[-1] in '把与及但或向约每为到由使从在再和比将以就仅不按而对第该只更也均都则是有':cost+=.22
         yield i,cost
@@ -99,6 +100,25 @@ def balance(text,rect,pt,name,bold=False,protected=()):
             answer='\n'.join(state[len(text)][1])
             if ''.join(answer.split())==''.join(text.split()):return answer
     return text
+
+def finish_text(book):
+    """Apply the same wrapping to plain, hand-placed body text. Keep all authored breaks and footers."""
+    if not getattr(book,'balance',False):return
+    terms=book.brief.get('terms') or ()
+    for page in book.pages:
+        if page.get('role')=='cover':continue
+        for item in page['items']:
+            if item.get('kind')!='text' or item.get('name') in ('Title','citation','page_number','Setup'):continue
+            if set(item)-{'name','kind','box','pt','style','text'} or 'box' not in item:continue
+            style=item.get('style',{})
+            if not (style.get('flush') and style.get('align','left')=='left' and
+                    style.get('after',0)==0 and 1<=style.get('leading',1)<=1.15):continue
+            if not (isinstance(item.get('pt'),(int,float)) and 12<=item['pt']<=28):continue
+            text=item.get('text','')
+            if '\n' in text or '\r' in text or '\v' in text or '\t' in text:continue
+            value=balance(text,item['box'],item['pt'],style.get('font') or book.font,style.get('bold',False),terms)
+            if value!=text and ''.join(value.split())==''.join(text.split()):item['text']=value
+
 
 def latin_heading(text):
     return sum(c.isascii() and c.isalpha() for c in text)>=max(8,len(text)*.48)

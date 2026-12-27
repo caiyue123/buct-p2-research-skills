@@ -3,17 +3,31 @@ from collections import defaultdict
 from hashlib import sha256
 import re
 
+# Figure 1, Extended Data Figure 1 and Supplementary Figure 1 may all occur.
+# Keep the series through lookup, caption checks and projected Chinese labels.
+SERIES=r"(?:(?:(?<![a-z0-9_])(?:extended[\s-]+data|supplementary|supplemental|suppl\.?|appendix)\s+|(?:扩展数据|扩展|扩充数据|补充材料|补充|附录|附)\s*))?"
+def series(s):
+    prefix=re.match(SERIES,s.strip(),re.I)[0].strip().casefold()
+    if prefix.startswith(('extended','扩展','扩充')):return '扩展数据'
+    if prefix.startswith(('appendix','附录')):return '附录'
+    if prefix:return '补充'
+    return ''
+def figure_label(tag):
+    prefix,n=tag.rsplit("图",1)
+    return {'':'','扩展数据':'Extended Data ','补充':'Supplementary ','附录':'Appendix '}[prefix]+'Fig. '+n
+
 NUMBER=r"([sS]?\d+(?:\.\d+)*(?:\([a-zA-Z]\)|[a-zA-Z])?)(?![a-zA-Z0-9]|\.\d)"
-FIG=re.compile(r"(?:\bfig(?:ure)?\.?|图)\s*"+NUMBER,re.I)
+FIG=re.compile(SERIES+r"(?:\bfig(?:ure)?\.?|图)\s*"+NUMBER,re.I)
 def ids(t):
     out=set()
     for m in FIG.finditer(t):
-        out.add(m[1].casefold())
+        prefix=series(m[0])
+        out.add(prefix+m[1].casefold())
         pos=m.end()
         while True:
             entry=re.match(r"\s*、\s*"+NUMBER,t[pos:])
             if not entry:break
-            out.add(entry[1].casefold())
+            out.add(prefix+entry[1].casefold())
             pos+=entry.end()
     return out
 
@@ -45,15 +59,15 @@ def image_index(file,n,cache):
     anchors=set()
     for line in raw.splitlines():
         hit=FIG.match(line.strip())
-        if hit:anchors.add(hit[1].casefold())
+        if hit:anchors.add(series(hit[0])+hit[1].casefold())
     captions=[]
     for y,chunks in lines.items():
         chunks.sort()
         words=" ".join(s for _,s in chunks)
         words=re.sub(r"^((?:fig(?:ure)?\.?|图)\s*[sS]?\d+)\s+(\d+)(?=\s|$)",r"\1\2",words,flags=re.I)
         hit=FIG.match(words)
-        if hit and hit[1].casefold() in anchors:
-            captions.append((chunks[0][0],y,hit[1].casefold()))
+        if hit and series(hit[0])+hit[1].casefold() in anchors:
+            captions.append((chunks[0][0],y,series(hit[0])+hit[1].casefold()))
     index=[]
     for im in pg.images:
         name=im.name
