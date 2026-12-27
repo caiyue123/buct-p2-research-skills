@@ -18,7 +18,8 @@ from delivery import filenames, contract_result, tables
 from report import render
 
 HERE = Path(__file__).resolve().parent
-MODULES = ("run.py", "sources.py", "cohort.py", "inference.py", "recount.py", "report.py", "figures.py", "delivery.py")
+MODULES = ("run.py", "sources.py", "cohort.py", "inference.py", "recount.py", "report.py", "figures.py", "delivery.py",
+           "scope.py", "stability.py", "contract.py", "starter.py", "clauses.py", "derivation.py", "biff_values.py", "projected.py")
 ENTRY = '''"""Offline replay. Use new output and work directories."""
 from pathlib import Path
 import sys
@@ -47,13 +48,15 @@ def index(root):
 
 def snapshot(src, plan):
     paths = {"task.md", "case.json", "dictionary.md", plan["input"]}
-    for k in ("population", "mirror"):
+    for k in ("population", "mirror","inventory"):
         if plan.get(k, {}).get("input"):
             paths.add(plan[k]["input"])
     if (src / "case.json").is_file():
         doc = read(src / "case.json")
-        if isinstance(doc.get("dictionary"), str):
-            paths.add(doc["dictionary"])
+        from scope import dictionary_name
+        if dictionary_name(doc):
+            paths.add(dictionary_name(doc))
+    paths.update(k for k in ("README.md","data_dictionary.md") if (src/k).is_file())
 
     def signature(name):
         p = under(src, name)
@@ -71,6 +74,10 @@ def compute(plan, source, analyses, files):
     from inference import analyse, holm
     from recount import verify
     material = reconcile(source, plan)
+    from scope import intent, sql_anchor
+    from stability import assess
+    intent(source,material,plan,analyses)
+    sql_anchor(source,material,plan,analyses)
     results = []
     checks = {}
     for a, f in zip(analyses, files):
@@ -78,6 +85,9 @@ def compute(plan, source, analyses, files):
         stats = analyse(material, subset, a)
         stats["provisional"] = bool(material["issues"] or stats["issues"])
         checks[a['name']] = verify(material, plan, a, subset, stats)
+        if a.get("diagnose",True) and not stats["provisional"]:
+            assess(material,plan,a,subset,stats,checks[a['name']])
+            stats["provisional"] = bool(material["issues"] or stats["issues"])
         results.append((a, subset, stats, f))
     if plan.get("family") == "holm":
         tests = [s for a, c, s, _ in results if a["method"] != "describe"]
@@ -89,6 +99,8 @@ def compute(plan, source, analyses, files):
                 s["test"]["p_holm"] = q
             from recount import verify_holm
             verify_holm(good, len(tests), checks)
+    from derivation import attach
+    attach(results)
     return material, results, checks
 
 
@@ -97,7 +109,8 @@ def draw_checked(stage, work, a, c, s, f, env):
     image = stage / f["figure"]
     mark = stage / f["marks"]
     fingerprint = dump([a, c["values"], s["test"], s["groups"], s["issues"], s["provisional"], s.get("versions"),
-                        s.get("pairwise"), s.get("model_rows"), c["order"], env, image.suffix, digest(HERE / "figures.py"), digest(HERE / "inference.py")])
+                        s.get("pairwise"), s.get("model_rows"), c.get("strata"), s.get("stratified"), s.get("alternatives"), c["order"], env, image.suffix,
+                        digest(HERE / "figures.py"), digest(HERE / "inference.py"), digest(HERE / "stability.py")])
     key = hashlib.sha256((fingerprint + digest(HERE / "run.py")).encode("utf8")).hexdigest()
     cache = work / "figures" / key
     parts = [image, mark] + ([image.with_suffix(".png")] if image.suffix != ".png" else [])
@@ -149,6 +162,10 @@ def check_marks(marks, c, a, s):
         intervals = [dict(alpha=a["alpha"], **{k: v[k] for k in ("first", "second", "difference", "low", "high")}) for v in s["pairwise"]]
     if marks.get("group_intervals") != intervals:
         return False
+    expected_alts=[dict(rule=k,n=v["n"],value=v["value"]) for k,v in s.get("alternatives",{}).items()
+                   if k in ("observed","unique") and v.get("metric")=="difference" and v["removed_ids"] and not s["provisional"]]
+    if marks.get("alternative_points") != expected_alts:
+        return False
     line = None
     if a["method"] == "linear" and "slope" in s["test"]:
         xvalues = [r["x"] for r in c["values"]]
@@ -160,6 +177,9 @@ def check_marks(marks, c, a, s):
     if marks.get("diagnostics") != expected_diagnostics:
         return False
     if a.get("x"):
+        layered=bool(s.get("stratified") and s["stratified"].get("centered_r") is not None and len(s["stratified"]["summary"])<=6)
+        if marks.get("stratified") != (c.get("strata") if layered else None):
+            return False
         return (style == "scatter" and len(pts) == s["distinct_pairs"] and len({(m["x"], m["y"]) for m in pts}) == len(pts)
                 and all(len(m["ids"]) == m["count"] and m["count"] > 0 for m in pts)
                 and sorted((k, m["x"], m["y"]) for m in pts for k in m["ids"]) == sorted((r["id"], r["x"], r["y"]) for r in c["values"]))
@@ -190,10 +210,13 @@ def check_marks(marks, c, a, s):
 
 
 def stageout(plan, src, stage, work, checkpoint, entry=None):
+    from contract import public_result
+    from starter import prepare, proof, bind_case
     env = environment()
     has_case = (src / "case.json").is_file()
     case = read(src / "case.json") if has_case else {}
     need(isinstance(case, dict), "case.json must be an object")
+    plan=prepare(plan,src,case)
     analyses = endpoints(plan)
     files = filenames(plan, analyses, stage)
     inputs = snapshot(src, plan)
@@ -223,19 +246,23 @@ def stageout(plan, src, stage, work, checkpoint, entry=None):
         requirements, paths, _ = contracts(case)
         ensure_contract(doc, requirements)
         doc["issues"] += ["未生成 " + p for p in paths if p not in ("result.json", files[0]["report"], "solve.py")]
-        save(stage / "result.json", doc)
+        save(stage / "result.json", public_result(case,doc))
+        save(stage / "evidence.json",doc)
         target = stage / files[0]["report"]
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text("# 部分交付\n\n" + str(exc) + "\n\n请先补齐材料，再用随附入口生成新结果。\n", encoding="utf8")
         save(stage / "manifest.json", dict(inputs=inputs, files=index(stage), status="partial"))
         return doc
     checkpoint("statistics", checks=checks)
+    bind_case(plan,case,data,results)
+    save(stage / "plan.json",plan)
     issues = list(data["issues"])
     if has_case and not case:
         issues.append("case.json 为空，缺案例编号与交付要求")
     if has_case and "output_contract" not in case:
         issues.append("case.json 缺少 output_contract，需按任务原文人工核对")
-    if isinstance(case.get("dictionary"), str) and not under(src, case["dictionary"]).is_file():
+    from scope import dictionary_name
+    if dictionary_name(case) and not under(src, case["dictionary"]).is_file():
         issues.append("未找到 case.json 指定的字典，请核对资料 " + case["dictionary"])
     for a, c, s, f in results:
         issues.extend(s["issues"])
@@ -259,8 +286,10 @@ def stageout(plan, src, stage, work, checkpoint, entry=None):
     report.parent.mkdir(parents=True, exist_ok=True)
     context = dict(status=doc["status"], issues=doc["issues"], environment=env, report=files[0]['report'])
     report.write_text(render(plan, data, results, context, stage), encoding="utf8", newline="\n")
-    save(stage / "result.json", doc)
-    need(read(stage / "result.json") == doc, "output JSON did not round-trip")
+    public=public_result(case,doc)
+    save(stage / "result.json", public)
+    need(read(stage / "result.json") == public, "output JSON did not round-trip")
+    save(stage / "evidence.json",proof(plan,data,results,doc,index(stage)))
     if inputs != snapshot(src, plan):
         raise ValueError("input has changed while the analysis was running")
     save(stage / "manifest.json", dict(inputs=inputs, files=index(stage), status=doc["status"], issues=issues))
@@ -278,13 +307,14 @@ def check(root, src=None):
     result = read(root / "result.json")
     plan = read(root / "plan.json")
     case = read(root / "case.json")
-    need(result.get("case_id") == case.get("case_id") and result["status"] == receipt["status"], "case/status mismatch")
+    evidence=read(root / "evidence.json")
+    need(result.get("case_id") == case.get("case_id") and evidence["status"] == receipt["status"], "case/status mismatch")
     if src:
         src = Path(src).resolve()
         need(src.is_dir(), "supply original INPUT directory")
         need(snapshot(src, plan) == receipt["inputs"], "source or task changed: regenerate from input")
         need(case == (read(src / "case.json") if (src / "case.json").is_file() else {}), "case copy differs")
-        need((root / "checks.json").is_file() or (result["status"] == "partial" and "analysis" not in result),
+        need((root / "checks.json").is_file() or (receipt["status"] == "partial" and "analysis" not in evidence),
              "statistical checks missing")
         if (root / "checks.json").exists():
             analyses = endpoints(plan)
@@ -303,13 +333,16 @@ def check(root, src=None):
                     image = root / f["figure"]
                     need(linked_image(marks, image, image.with_suffix(".png")), "figure and measured marks belong to different exports")
                 else:
-                    need(result["status"] == "partial" and not (root / f["figure"]).exists() and
+                    need(receipt["status"] == "partial" and not (root / f["figure"]).exists() and
                          any(t.startswith("未完成图形 " + a["name"] + " ") for t in receipt["issues"]), "missing plot evidence")
-            doc = contract_result(case, plan, data, results, result["environment"], root, receipt["issues"])
-            need(doc == result, "result fields no longer match source values")
+            from contract import public_result
+            from starter import proof
+            doc = contract_result(case, plan, data, results, evidence["environment"], root, receipt["issues"])
+            need(public_result(case,doc) == result, "result fields no longer match source values")
+            need(proof(plan,data,results,doc,now)==evidence,"evidence differs")
             context = dict(status=doc["status"], issues=doc["issues"], environment=doc["environment"], report=files[0]['report'])
             need(render(plan, data, results, context, root) == (root / files[0]["report"]).read_text("utf8"), "report binding changed")
-    return dict(status=result["status"], files=len(now), check="recomputed" if src and (root / "checks.json").exists() else "file integrity", issues=result.get("issues", []))
+    return dict(status=receipt["status"], files=len(now), check="recomputed" if src and (root / "checks.json").exists() else "file integrity", issues=evidence.get("issues", []))
 
 
 def run(plan, src, out, work=None, *, entry=None):
@@ -352,6 +385,58 @@ def run(plan, src, out, work=None, *, entry=None):
         state.update(status="failed", error=type(e).__name__ + ": " + str(e))
         save(work / "run.json", state)
         raise
+
+
+def revise(plan,src,out,work):
+    """Replace only an intact draft of this same case. Keep the first delivery outside OUTPUT."""
+    src,out,work=[Path(p).resolve() for p in (src,out,work)]
+    need(out.is_dir() and out.name and (out/"manifest.json").is_file(),"revise needs an existing delivery; start with run")
+    need(all(p!=q and p not in q.parents and q not in p.parents for p,q in ((src,out),(out,work),(src,work))),
+         "use separate INPUT, OUTPUT and WORK directories")
+    def intact():
+        for file in out.rglob("*"):
+            need(not file.is_symlink() and out in file.resolve().parents and (file.is_file() or file.is_dir()),
+                 "unmanaged entry in existing output")
+            need("__pycache__" not in file.relative_to(out).parts and
+                 (not file.is_dir() or any(file.iterdir())),"foreign directory in output; use a new location")
+        check(out)
+        receipt=read(out/"manifest.json")
+        old=read(out/"plan.json")
+        need(snapshot(src,old)==receipt["inputs"],"original input changed; use a new output")
+        need((read(src/"case.json") if (src/"case.json").exists() else {})==read(out/"case.json"),
+             "case changed; use a new output")
+        return receipt
+    start=intact()
+    work.mkdir(exist_ok=True,parents=True)
+    root=Path(tempfile.mkdtemp(prefix="revision-",dir=work))
+    nextout=root/"candidate"
+    backup=root/"previous"
+    answer=run(plan,src,nextout,root/"progress")
+    check(nextout,src)
+    if answer["status"]!="complete":
+        answer.update(published=False,retained=start["status"],candidate=str(nextout),
+                      next="新版仍有待核事项，保留了先前交付。查 candidate 订正计划后再 revise。")
+        return answer
+    need(intact()==start,"draft changed while revising")
+    backup.mkdir()
+    moved=[];installed=[]
+    try:
+        for f in sorted(out.iterdir(),key=lambda x:x.name!="manifest.json"):
+            shutil.move(str(f),str(backup/f.name))
+            moved.append(f.name)
+        check(backup)
+        for f in sorted(nextout.iterdir(),key=lambda x:x.name=="manifest.json"):
+            need(not (out/f.name).exists(),"output changed during revision")
+            shutil.move(str(f),str(out/f.name))
+            installed.append(f.name)
+        result=check(out,src)
+    except Exception:
+        for k in reversed(installed):
+            if not (nextout/k).exists():shutil.move(str(out/k),str(nextout/k))
+        for k in reversed(moved):
+            if not (out/k).exists():shutil.move(str(backup/k),str(out/k))
+        raise
+    return dict(result,published=True,backup=str(backup))
 
 
 def trace(root, key, endpoint=None):
@@ -400,12 +485,20 @@ def main(argv=None):
         sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
-    sub.add_parser("inspect", help="profile files, fields, cases and read-only database metadata").add_argument("input")
+    sub.add_parser("inspect", help="profile files, fields, cases and read-only database metadata").add_argument("input",nargs="?",default="/input")
+    start=sub.add_parser("start",help="show the task, fields, levels, and required deliverables")
+    start.add_argument("input",nargs="?",default="/input")
+    start.add_argument("work",nargs="?",default=None)
     r = sub.add_parser("run", help="create a portable delivery from a plan and original data")
     r.add_argument("plan")
-    r.add_argument("input")
-    r.add_argument("output")
+    r.add_argument("input",nargs="?",default="/input")
+    r.add_argument("output",nargs="?",default="/app/output")
     r.add_argument("work", nargs="?")
+    u=sub.add_parser("revise",help="verify a new plan for the same input, archive the old draft, then publish a complete revision")
+    u.add_argument("plan")
+    u.add_argument("input",nargs="?",default="/input")
+    u.add_argument("output",nargs="?",default="/app/output")
+    u.add_argument("work",nargs="?",default="/app/work")
     ch = sub.add_parser("check", help="verify files, plus source and results when INPUT is supplied")
     ch.add_argument("output")
     ch.add_argument("input", nargs="?")
@@ -413,11 +506,31 @@ def main(argv=None):
     tr.add_argument("output")
     tr.add_argument("key")
     tr.add_argument("--endpoint")
+    walk=sub.add_parser("explain",help="recover the main estimate from observation-level terms")
+    walk.add_argument("output")
+    walk.add_argument("field",nargs="?",help="optional dot path to a primary estimate in result.json")
+    walk.add_argument("--endpoint")
     args = parser.parse_args(argv)
+    if args.action == "start":
+        from starter import overview,compact_overview
+        ans=overview(args.input,args.work or ("/app/work" if args.input=="/input" else None))
+        print(compact_overview(ans))
+        return
     if args.action == "trace":
         ans = trace(args.output, args.key, args.endpoint)
+    elif args.action=="explain":
+        from derivation import explain
+        check(args.output)
+        ans=explain(args.output,args.endpoint,args.field)
+    elif args.action == "revise":
+        ans=revise(read(args.plan),args.input,args.output,args.work)
     elif args.action == "run":
-        ans = run(read(args.plan), args.input, args.output, args.work)
+        job=args.work or ("/app/work" if args.input=="/input" else None)
+        ans = run(read(args.plan), args.input, args.output, job)
+        summary=read(Path(args.output)/"result.json")
+        if isinstance(summary.get("summary"),str):ans["summary"]=summary["summary"][:650]
+        if ans["status"]=="partial":
+            ans["next"]="按 issues 核对。查 evidence.json、统计底稿和真实约定，订正计划后用 revise 替换完整性未变的同案初稿，或向新目录 run。"
     elif args.action == "inspect":
         ans = profile(args.input)
     else:
@@ -426,4 +539,8 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (ValueError, OSError, KeyError, IndexError, Gap, TypeError) as exc:
+        print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        raise SystemExit(2)

@@ -20,6 +20,10 @@ def line(*vals):
     return "| " + " | ".join(fmt(v) for v in vals) + " |"
 
 
+def unspecified(unit):
+    return str(unit).strip().lower() in {"未知","未注明","未提供","未标注","未说明","无单位","无量纲","原值","单位未提供","未提供单位","未注明单位","单位未知","原始尺度","原值尺度","unknown","unspecified","not reported","unitless","dimensionless","n/a"}
+
+
 def claim(a, c, s, provisional=False):
     m, t = s['method'], s['test']
     ci = f"{100 * (1 - a['alpha']):g}%"
@@ -37,8 +41,9 @@ def claim(a, c, s, provisional=False):
     if m in ("paired", "welch"):
         contrast = f"{c['order'][0]} − {c['order'][1]}"
         prefix = (f"{s['n']} 对完整观测，配对 t 检验" if m == "paired" else f"Welch t 检验，两组分别有 {t['n1']}、{t['n2']} 个单元")
-        return (f"**{contrast} 的均值差为 {fmt(t['difference'])} {s['unit']}**，{ci} 置信区间为 "
-                f"[{fmt(t['low'])}, {fmt(t['high'])}] {s['unit']}。{prefix}，"
+        suffix="" if unspecified(s["unit"]) else " "+s["unit"]
+        return (f"**{contrast} 的均值差为 {fmt(t['difference'])}{suffix}**，{ci} 置信区间为 "
+                f"[{fmt(t['low'])}, {fmt(t['high'])}]{suffix}。{prefix}，"
                 f"t = {fmt(t['t'])}，df = {fmt(t['df'])}，双侧 {pv(t['p'])}。{decision}。")
     if m in ("anova", "welch_anova"):
         name = "单因素方差分析" if m == "anova" else "Welch 单因素方差分析"
@@ -53,7 +58,9 @@ def claim(a, c, s, provisional=False):
                 "并列观测取平均秩。该系数刻画单调关联，不能归因为因果效应。")
     if m == "pearson":
         interval = f"{ci} Fisher 变换置信区间为 [{fmt(t['low'])}, {fmt(t['high'])}]。" if 'low' in t else ''
-        return f"**Pearson r = {fmt(t['r'])}**，双侧 {pv(t['p'])}，df = {t['df']}。{interval}线性关联不能确立因果关系。"
+        direction="正" if t["r"]>0 else "负" if t["r"]<0 else "零"
+        return (f"样本呈{direction}相关，**Pearson r = {fmt(t['r'])}**，双侧 {pv(t['p'])}，df = {t['df']}。"
+                f"{interval}线性关联不能确立因果关系。")
     return (f"**一元最小二乘斜率为 {fmt(t['slope'])} {s['unit']}/({a['xunit']})**，{ci} 置信区间为 "
             f"[{fmt(t['low'])}, {fmt(t['high'])}]。截距 {fmt(t['intercept'])} {s['unit']}，R² = {fmt(t['r2'])}，"
             f"斜率标准误为 {fmt(t['se'])}，df = {t['df']}，斜率双侧 {pv(t['p'])}。仅描述样本范围内的线性关系。")
@@ -68,7 +75,16 @@ def describe(a, c, s, provisional=False):
     rows = [f"## {label}", "", claim(a, c, s, provisional or bool(s["issues"])), ""]
     if s["issues"]:
         rows.extend(["**限制**　" + "。".join(s["issues"][:8]), ""])
-    rows.append(f"{a['design']}。测量列 {a['y']}（{a['unit']}）。共有 {c['raw_n']} 条输入，"
+    arithmetic=s.get("derivation",{})
+    if "sum" in arithmetic:
+        rows.extend([f"**复算 {arithmetic['quantity']}**　{arithmetic['formula']}在 terms.csv 中选 analysis 为 {a['name']} 的 {arithmetic['rows']} 行，"
+                     f"将 term 列求和得到 {fmt(arithmetic['sum'])}。这是固定样本下的计算分解，不能代表逐个删除样本的影响。",""])
+    elif "sums" in arithmetic:
+        rows.extend([f"各组均值可用 terms.csv 中 analysis 为 {a['name']} 的记录按 group 分别加总 term 列得到。",""])
+    elif arithmetic.get("reason"):
+        rows.extend(["逐项加和的数值检查未通过，未导出该分解。请核对数值尺度和计算底稿。",""])
+    design=a["design"].strip().rstrip("。.")
+    rows.append(f"{design}。测量列 {a['y']}（{a['unit']}）。共有 {c['raw_n']} 条输入，"
                 f"{c['included_rows']} 条进入计算，排除 {c['raw_n'] - c['included_rows']} 条，归为 {s['n']} 个分析单元。")
     if a.get("subject"):
         rows.append(f"按 {a['subject']} 先用 {a['aggregate']} 汇总合格复测，每个单元等权。")
@@ -107,7 +123,8 @@ def describe(a, c, s, provisional=False):
                      "|---|---:|---:|---:|---:|---:|---:|---:|"])
         for g in s["groups"]:
             rows.append(line(*(g.get(k) for k in ("group", "n", "mean", "sd", "median", "q1", "q3")), len(g.get("iqr_review", []))))
-        rows.extend(["", f"表中数值单位为 {a['unit']}。组内超出四分位数上下 1.5 倍四分位距的点仅标记并保留。", ""])
+        units="" if unspecified(a["unit"]) else f"表中测量值的单位为 {a['unit']}。"
+        rows.extend(["", units+"低于 Q1 − 1.5 × IQR 或高于 Q3 + 1.5 × IQR 的点仅标记并保留。", ""])
     details = s["diagnostics"]
     if s["test"]:
         if "p_holm" in s["test"]:
@@ -134,6 +151,9 @@ def describe(a, c, s, provisional=False):
     if "distinct_pairs" in s:
         xvals = [r['x'] for r in c["values"]]
         rows.append(f"纳入的 {a['x']} 从 {fmt(min(xvals))} 至 {fmt(max(xvals))} {a['xunit']}。")
+        if "x_summary" in details:
+            xs=details["x_summary"]
+            rows.append(f"横轴均值 {fmt(xs['mean'])}，中位数 {fmt(xs['median'])}。按同一四分位距规则，横轴标记 {len(xs['iqr_review'])} 条，编号见统计底稿的 diagnostics.x_summary。")
         rows.append(f"横轴 {a['x']}（{a['xunit']}），纵轴 {a['y']}（{a['unit']}）。"
                     f"共有 {s['distinct_pairs']} 个不同坐标，保留其余 {s['n'] - s['distinct_pairs']} 个重合观测。"
                     f"横、纵轴扣除各自唯一值后的重复数分别为 {details['tied_x']} 和 {details['tied_y']}。")
@@ -221,11 +241,61 @@ def describe(a, c, s, provisional=False):
             rows.append("\n正文列前 15 处，完整变化见统计底稿。")
     elif v:
         rows.extend(["", "样本、组别、核对范围或读数不满足固定条件，未计算来源替换界限。"])
-    if c["values"]:
+    if s.get("stratified"):
+        v=s["stratified"]
+        rows.extend(["","### 总体与分层","",
+                     f"按 {v['column']} 分层。总体 r = {fmt(v['pooled_r'])}，两个变量分别减去本层均值后合并，r = {fmt(v['centered_r'])}。"
+                     + ("**方向相反，总体趋势不能代表层内关系。**" if v['opposite'] else "分层内的关系需逐层看，去均值结果不是各层系数的算术平均。"),
+                     "",line(v["column"],"n","x 均值","y 均值","层内 r"),"|---|---:|---:|---:|---:|"])
+        for item in v["summary"][:20]:
+            rows.append(line(*(item[k] for k in ("group","n","x_mean","y_mean","r"))))
+        if len(v["summary"])>20:
+            rows.append("\n前 20 层列于此，全部见统计底稿。")
+        if any(g["r"] is None for g in v["summary"]):
+            rows.append("\n横线表示该层观测不足或缺少变异，相关不可估。")
+        rows.extend(["",f"将两变量的离均差乘积和拆成层内项与层间项，两项均除以总体离均差平方和之积的平方根。"
+                     f"层内贡献 {fmt(v['within_contribution'])}，层间贡献 {fmt(v['between_contribution'])}，相加得到总体 r。"
+                     "贡献项不同于用层内变异标准化的去均值相关。分层结果只作描述，不能据此推断因果。原始点与去均值坐标见 strata.csv。"])
+    if s.get("alternatives"):
+        rows.extend(["","### 改变样本口径会怎样","",
+                     line("对照规则","n","统计量","主分析","另算","另算减主分析"),"|---|---:|---|---:|---:|---:|"])
+        terms={"difference":"均值差","slope":"斜率","f":"F","rho":"ρ","mean":"均值"}
+        for z in s["alternatives"].values():
+            rows.append(line(z["label"],z["n"],terms.get(z.get("metric"),z.get("metric","—")),z.get("primary"),z.get("value"),z.get("delta")))
+        rows.append("")
+        for k,z in s["alternatives"].items():
+            warning=(" **估计方向反转。**" if z.get("opposite") else "")
+            if "reason" in z:
+                rows.append(z["label"]+"无法估计，原因是 "+z["reason"]+"。")
+            else:
+                example="，例如 "+", ".join(z["removed_ids"][:4]) if z["removed_ids"] else ""
+                phrase=f"会少 {len(z['removed_ids'])} 个单元{example}。" if z["removed_ids"] else "没有改变纳入名单。"
+                if k=="unique" and z["removed_ids"]:
+                    phrase+=f"去重依据为 {len(z['columns'])} 个字段。不同编号可能是独立的重复测量，仍按原定口径报告。"
+                if k=="observed" and z["removed_ids"]:
+                    phrase+="这会改变目标人群或样本构成。附加信息的可得性可能与测量值有关，需考虑选择偏倚。"
+                rows.append(f"- {z['label']}"+phrase+warning)
+        rows.extend(["","原定样本与主检验保持不变。以上是样本选择的影响，不用于按结果删点或选择更小的 p 值。规则涉及的列、受影响编号及变化见 sensitivity.csv。"])
+    if "welch_check" in s:
+        w=s["welch_check"]
+        if "p" in w:
+            rows.extend(["",f"作为方差不等时的核对，Welch F({w['df1']}, {fmt(w['df2'])}) = {fmt(w['f'])}，{pv(w['p'])}。"
+                         "它检验同一组均值假设，不改变预定的主检验。"])
+        else:rows.append("\n方差不等时的补充核对不可估。"+w["reason"])
+    ex=(s.get("stratified") or {}).get("example")
+    if ex:
+        i,j=ex["records"]
+        desc="升高" if j["y"]>i["y"] else "降低"
+        rows.extend(["",f"**个体层面的反例**　同属 {ex['group']} 的两条记录在原表第 {i['line']}、{j['line']} 个数据行，编号 {i['id']}、{j['id']}。"
+                     f"后者的 {a['x']} 更大（{fmt(j['x'])} 对 {fmt(i['x'])} {a['xunit']}），{a['y']} 却相对前者{desc}（{fmt(j['y'])} 对 {fmt(i['y'])} {s['unit']}）。"
+                     "这一对观测与总体相关方向相反。总体趋势不适用于每一对个体。"])
+    elif c["values"]:
         example = c["values"][0]
         seq = ", ".join(map(str, example['lines'][:8]))
         rows.extend(["", f"抽查 {example['id']}。该点的原表逻辑记录号为 {seq}" + (" 等" if len(example['lines']) > 8 else "") +
-                     f"，进入 {example['group']} 组，分析值为 {fmt(example['y'])} {s['unit']}。记录号从首个数据行按 1 起算。"])
+                     (f"，进入 {example['group']} 组" if a.get("group") else "")+
+                     (f"，{a['x']} 为 {fmt(example['x'])} {a['xunit']}" if a.get("x") else "")+
+                     f"，{a['y']} 为 {fmt(example['y'])}"+("" if unspecified(s["unit"]) else " "+s["unit"])+"。记录号从首个数据行按 1 起算。"])
     rows.extend(["", f"**解释边界**　{a['limitations']}", ""])
     return rows
 
@@ -233,7 +303,8 @@ def describe(a, c, s, provisional=False):
 def render(plan, data, results, meta, base):
     partial = meta['status'] != "complete"
     provisional = any(r["skip"] == "unresolved_key" for r in data["records"]) or bool(data["issues"])
-    rows = ["# " + ("部分结果与待核事项" if partial else "数据分析报告"), ""]
+    title = (results[0][0].get("title") if len(results)==1 else plan.get("title")) or "科研数据分析"
+    rows = ["# " + ("部分结果与待核事项" if partial else title), ""]
     if partial:
         v = results[0][2].get("versions") or {}
         if provisional and v.get("applicable"):
@@ -250,7 +321,10 @@ def render(plan, data, results, meta, base):
     if plan.get("family") == "unadjusted":
         rows.extend(["多终点结果为未校正的单项比较，应按预先声明的范围解释。", ""])
     for a, c, s, files in results:
-        rows.extend(describe(a, c, s, provisional))
+        section=describe(a, c, s, provisional)
+        if len(results)==1 and not partial and section[0]=="## "+title:
+            section[0]="## 主要结果"
+        rows.extend(section)
         rows.extend(["分步行数、组别构成、可解析响应的均值与中位数见 " + files["flow"] + "。筛选中的描述用于核对，最终比较使用上表所列单元。", ""])
         if files.get("figure") and (base / files["figure"]).exists():
             image = files["figure"]
@@ -265,6 +339,8 @@ def render(plan, data, results, meta, base):
                 caption = "两组按编号显示每个样本。圆点为第一来源的值，菱形为有争议的另一读数，同一试样两点用线相连。"
             elif a.get("pair"):
                 caption = "左图每条线对应一对，顺序从减数到被减数。右图按配对差值作点。"
+            elif marks.get("stratified"):
+                caption = "左图是总体观测与总体拟合线，右图按层区分，线段只覆盖各层实测范围。点面积随相同坐标的观测数变化。拟合线仅辅助阅读线性趋势。"
             elif a.get("x"):
                 caption = "每个位置为一对数值，重合点的面积与记录数成正比。"
                 if a["method"] == "linear" and s["test"]:
@@ -279,6 +355,8 @@ def render(plan, data, results, meta, base):
                 caption += f"下图按前组减后组显示差值和单项 {100 * (1 - a['alpha']):g}% 区间。多重比较按表中 Holm 校正 p 判断。"
             elif marks.get("interval"):
                 caption += "下部为均值差及其双侧单项置信区间。"
+                if marks.get("alternative_points"):
+                    caption += "空心菱形只表示另选样本后的点估计，区间仅对应原分析。"
             mapping = marks["displayed"]["mapping"]
             if mapping:
                 caption += "图中短码释义为 " + "、".join(f"{k} 对应 {v}" for k, v in mapping.items()) + "。"
@@ -286,14 +364,17 @@ def render(plan, data, results, meta, base):
     audit = data["audit"]
     rows.extend(["## 数据、处理和复核", "", str(plan["source"]), ""])
     for name, entry in data['sources'].items():
-        desc = {"primary": "分析来源", "mirror": "对照来源", "population": "范围核对"}[name]
+        desc = {"primary": "分析来源", "mirror": "对照来源", "population": "范围核对", "inventory":"无共同编号的转录来源"}[name]
         rows.append(f"- {desc}　{entry['file']}，读取 {entry['n']} 条，SHA-256 前 12 位为 {entry['sha256'][:12]}。")
     rows.extend(["", f"主键重复的额外行数为 {audit['duplicate_rows']}。忽略标识列后，其余字段完全相同的额外记录有 {audit['duplicates_ignoring_key']} 条，不能仅凭数值相同删去不同编号。"])
     for name, entry in data["sources"].items():
         if entry.get("blank_lines"):
             rows.append(f"{name} 有 {len(entry['blank_lines'])} 个物理空行，不作为观测。行号映射见 audit.json。")
         if entry.get("values_only"):
-            rows.append(f"{name} 读取旧版表格缓存值，请在原件核实公式、格式与编号。")
+            if entry.get("reader")=="built-in BIFF8":
+                rows.append(f"{name} 使用内置 BIFF8 受限读取器取工作表原值。请在原件核实格式、单位与编号。")
+            else:
+                rows.append(f"{name} 使用 xlrd 读取旧版表格缓存值，请在原件核实公式、格式与编号。")
     missing_cols = [f"{k} {n} 条" for k, n in audit["missing_counts"].items() if n]
     rows.append("按本次字典识别的缺失为 " + ("、".join(missing_cols) or "0 条") + "。原始字段、查询、单位换算和逐条去留可由 raw.json、plan.json、audit.json 和各终点的明细复核。")
     if audit.get("missing_hints") and plan.get("missing_basis"):
@@ -307,6 +388,30 @@ def render(plan, data, results, meta, base):
             rows.append("缺少可核实的清单，关联前后覆盖范围待查。")
     elif plan.get("sql"):
         rows.append("样本范围限本次查询返回的记录，未由独立名册证实覆盖全表。")
+    anchor=audit.get("sql_crosscheck",{})
+    if anchor.get("state")=="checked":
+        rows.extend(["",f"用 {', '.join(anchor['key'])} 重读底表 {anchor['table']}。底表 {anchor['source_n']} 行，查询 {anchor['selected_n']} 行。"
+                     f"缺 {len(anchor['missing'])} 键，多 {len(anchor['extra'])} 键，重复 {len(anchor['repeated'])} 键。"
+                     f"逐键核对 {', '.join(anchor['columns'])}，同名字段有 {len(anchor['differences'])} 处差异。实际 SQL 见 queries.sql。"])
+    elif anchor:
+        rows.append("\n查询与底表直接复核的限制为 "+anchor.get("reason","无唯一对应字段")+"。")
+    if audit.get("inventory"):
+        inv=audit["inventory"]
+        rows.extend(["","### 没有共同编号的转录核对","",inv["basis"],
+                    f"按 {', '.join(inv['fields'])} 形成组合，在每个组合内取两边出现次数的较小者。"
+                    f"共匹配 {inv['matched']} 条，第二来源缺少 {inv['missing']} 条、多出 {inv['extra']} 条。"
+                    "不能据此指定某个编号与另一表某一行对应。转换、保留位数和各组合的来源行见 plan.json 与 inventory.csv。"])
+        dif=[v for v in data['inventory_rows_summary'] if v["delta"]]
+        if dif:
+            if inv["same_patterns"]:
+                rows.append(f"两个来源都有相同的 {inv['distinct_primary']} 种组合，仅比较不同组合的集合会漏掉以上差异。")
+            if inv["authority"]=="primary":
+                rows.append("按所述来源依据，以主表为准。第二份记录仅用于审查转录完整性。")
+            rows.extend(["",line("组合（约定比较单位）","主表","第二来源","第二来源减主表"),"|---|---:|---:|---:|"])
+            for item in dif[:20]:rows.append(line(item["signature"],item["primary"],item["other"],item["delta"]))
+            if len(dif)>20:rows.append("\n此处列前 20 种差异，全部见 inventory.csv。")
+    if audit.get("task_checks",{}).get("confirmed"):
+        rows.append("\n已说明的口径差异为 "+"。".join(f"{k} {v}" for k,v in audit["task_checks"]["confirmed"].items())+"。")
     if "mirror" in plan:
         if audit["mirror_state"] == "unavailable":
             rows.extend(["", "第二来源不可用，无法判断匹配数量、差异记录或缺失标签。"])

@@ -6,7 +6,8 @@ from sources import need, keys, write_csv, under, save, text
 DEFAULTS = {"rows": "rows.csv", "ledger": "ledger.csv", "summary": "summary.csv", "figure": "figure.png",
             "marks": "marks.json", "stats": "statistics.json", "report": "report.md", "comparison": "comparison.csv", "flow": "flow.csv", "residuals": "residuals.csv"}
 RESERVED = {"result.json", "solve.py", "plan.json", "raw.json", "case.json", "audit.json",
-            "conflicts.csv", "checks.json", "manifest.json", "replay", "code", "queries.sql", "impact.csv"}
+            "conflicts.csv", "checks.json", "manifest.json", "replay", "code", "queries.sql", "impact.csv",
+            "inventory.csv","sensitivity.csv","evidence.json","strata.csv","quality.csv","terms.csv","requirements.txt","review.json"}
 UNIT_COLS = ["id", "unit_id", "group", "x", "y", "lines"]
 LEDGER = ["line", "id", "unit_id", "group", "x_raw", "y_raw", "x", "y", "source_line", "conflict", "reason", "included"]
 SUMMARY = ["group", "n", "mean", "sd", "median", "q1", "q3", "minimum", "maximum", "shapiro_p", "iqr_review"]
@@ -60,69 +61,34 @@ def value(obj, ref):
 
 
 def contracts(case):
-    contract = case.get("output_contract", {})
-    if isinstance(contract, list) and all(isinstance(k, str) for k in contract):
-        if any(k.endswith((".csv", ".json", ".md", ".png", ".py", ".svg", ".pdf", ".sql")) for k in contract):
-            contract = {k: {} for k in contract}
-        else:
-            return dict.fromkeys(contract), [], []
-    if not isinstance(contract, dict):
-        return {}, [], ["请按原任务的非字典 output_contract 单独复核"]
-    requests = []
-    payload = {}
-    notes = []
-    if "result.json" in contract or any(k.endswith((".csv", ".md", ".svg", ".png", ".pdf", ".json", ".py", ".sql")) for k in contract):
-        requests = [k for k in contract if k == "result.json" or Path(k).suffix]
-        payload = contract.get('result.json', {})
-        other = {k: v for k, v in contract.items() if k not in requests}
-        if other and isinstance(payload, dict):
-            payload = {**other, **payload}
-        elif other:
-            notes.append("请核对混合文件与结果要求")
-    else:
-        payload = contract
-    if isinstance(payload, list) and all(isinstance(x, str) for x in payload):
-        payload = dict.fromkeys(payload)
-    if not isinstance(payload, dict):
-        if payload:
-            notes.append("result.json 为自然语言约定，需按原文确认所需字段")
-        payload = {}
-    if set(payload) == {"required_fields"} and isinstance(payload["required_fields"], list) and all(isinstance(k, str) for k in payload["required_fields"]):
-        payload = dict.fromkeys(payload["required_fields"])
-    if payload.get("type") == "object" and "properties" in payload:
-        notes.append("JSON Schema 需另用对应版本的验证器做最终核验")
-        payload = payload["properties"] if isinstance(payload["properties"], dict) else {}
-    return payload, requests, notes
+    from contract import shape
+    req, files, notes, schema = shape(case)
+    return req,list(files),notes
 
 
 def ensure_contract(doc, req, prefix=""):
-    """Fill missing leaves with null only in partial results. Return paths for human resolution."""
-    notes = []
-    if not isinstance(req, dict):
-        return notes
+    """Mark unresolved fields explicitly, without populating optional schema properties."""
+    from contract import as_schema
+    notes=[]
     for key, rule in req.items():
-        path = prefix + key
+        path=prefix+key
+        spec=as_schema(rule)
+        child={}
+        if spec and isinstance(rule,dict) and "properties" in rule:
+            child={k:rule["properties"].get(k) for k in rule.get("required",[])}
+        elif spec is None and isinstance(rule,dict) and not any(k in rule for k in ("description","name","example")):
+            child=rule
         if key not in doc or doc[key] is None:
-            if isinstance(rule, dict) and not ("type" in rule or "description" in rule):
-                doc[key] = {}
+            if child:
+                doc[key]={}
             else:
-                doc[key] = None
-                notes.append(path)
+                nullable=spec and (spec.get("type")=="null" or isinstance(spec.get("type"),list) and "null" in spec["type"])
+                if key not in doc or not nullable:notes.append(path)
+                doc[key]=None
                 continue
-        if isinstance(rule, dict) and "type" not in rule and "description" not in rule:
-            if isinstance(doc[key], dict):
-                notes += ensure_contract(doc[key], rule, path + ".")
-            else:
-                notes.append(path + " (expected object)")
-        elif isinstance(rule, dict) and "type" in rule:
-            typ = rule["type"]
-            types = {"string": (str,), "boolean": (bool,), "integer": (int,), "number": (int, float), "array": (list,), "object": (dict,)}
-            if isinstance(typ, str) and typ in types and type(doc[key]) not in types[typ]:
-                notes.append(path + " (expected " + typ + ")")
-            if isinstance(doc[key], dict) and "properties" in rule:
-                notes += ensure_contract(doc[key], rule["properties"], path + ".")
-            if "enum" in rule and isinstance(rule["enum"], list) and doc[key] not in rule["enum"]:
-                notes.append(path + " (enum)")
+        if child:
+            if isinstance(doc[key],dict):notes+=ensure_contract(doc[key],child,path+".")
+            else:notes.append(path+" (expected object)")
     return notes
 
 
@@ -180,7 +146,13 @@ def cells(data, c, plan, custom=True):
 
 def tables(root, plan, data, results):
     save(root / "raw.json", {"sources": data['sources'], "primary": [r['raw'] for r in data['records']],
-                             "mirror": data['mirror_rows']})
+                             "mirror": data['mirror_rows'], "inventory":data.get("inventory_rows",[])})
+    if "inventory_rows_summary" in data:
+        write_csv(root/"inventory.csv",data["inventory_rows_summary"],"signature primary other matched delta primary_lines other_lines".split())
+    from stability import evidence_tables
+    from derivation import terms
+    terms(root,results)
+    evidence_tables(root, data, results)
     save(root / "audit.json", dict(data['audit'], sources=data['sources'], issues=data['issues']))
     hdr = "id primary_line mirror_line reason column mirror_column primary mirror converted use".split()
     write_csv(root / "conflicts.csv", data["conflicts"], hdr)
@@ -192,6 +164,9 @@ def tables(root, plan, data, results):
         if "sql" in m:
             params = json.dumps(m.get("params", []), ensure_ascii=True, allow_nan=False)
             sql.extend(["-- " + k + " / parameters in execution order: " + params, m["sql"].rstrip().rstrip(";") + ";", ""])
+    base_query=data["audit"].get("sql_crosscheck",{}).get("query")
+    if base_query:
+        sql.extend(["-- independent base record check",base_query+";",""])
     if sql:
         (root / "queries.sql").write_text("\n".join(sql), encoding="utf8")
     shifts = []
@@ -223,10 +198,16 @@ def contract_result(case, plan, data, results, env, root, issues):
     all_context = {}
     for a, c, s, files in results:
         available = {key: f for key, f in files.items() if key == "report" or (root / f).is_file()}
-        ctx = {**s, **s["test"], "blanks": c["blanks"], "input_n": c['raw_n'], "files": available}
+        ctx = {**s, **s["test"], "blanks": c["blanks"], "input_n": c['raw_n'], "files": available,
+               "kept":c["included_rows"],"excluded":c["raw_n"]-c["included_rows"],"flow":c["flow"],"exclusions":c["exclusions"],
+               "order":c["order"],"by_group":{g["group"]:g for g in s["groups"]}}
+        if len(s["groups"])==1:
+            for role in ("mean","sd","median","minimum","maximum","q1","q3","iqr_review"):
+                if role in s["groups"][0]:ctx[role]=s["groups"][0][role]
+        if "low" in s["test"] and "high" in s["test"]:ctx["ci"]=[s["test"]["low"],s["test"]["high"]]
         all_context[a["name"]] = ctx
     main = next(iter(all_context.values()), {})
-    context = {**main, "audit": audit, "all": all_context}
+    context = {**main, "audit": audit, "all": all_context, "inventory":audit.get("inventory",{})}
     names = main.get("files", {})
     doc = {"case_id": case.get("case_id"), "source": plan["source"],
            "limitations": " ".join(dict.fromkeys(a["limitations"] for a, _, _, _ in results)) or plan.get("limitations", "证据不完整"),
@@ -245,13 +226,45 @@ def contract_result(case, plan, data, results, env, root, issues):
             doc["n"] = main["n"]
         if audit.get("mirror_state") in ("aligned", "unequal coverage"):
             doc["conflict_ids"] = audit["conflict_ids"]
+    doc["evidence"]["stages"]="evidence.json"
+    if (root/"terms.csv").is_file():doc["evidence"]["calculation"]="terms.csv"
     doc["uncertainty"] = doc["limitations"]
+    context["changes"]=doc["changes"]
+    context["quality"]={k:audit[k] for k in ("input_n","duplicate_rows","duplicate_ids","duplicates_ignoring_key",
+        "missing_counts","blank_counts","mirror_state") if k in audit}
+    context["quality"].update(checks="checks.json",fields="quality.csv",audit="audit.json",analysis_issues={key:z["issues"] for key,z in all_context.items()})
+    context["assumptions_list"]=list(dict.fromkeys(a["design"] for a,c,s,f in results))
+    context["deliverables"]=list(dict.fromkeys([v for ctx in all_context.values() for v in ctx["files"].values()]
+        +[n for n in ("solve.py","plan.json","checks.json","quality.csv","audit.json","queries.sql","terms.csv",
+            "sensitivity.csv","comparison.csv","inventory.csv","impact.csv","strata.csv") if (root/n).is_file()]))
+    if results and not uncertain and not main.get("issues"):
+        from report import claim
+        a,c,s,f=results[0]
+        summary=claim(a,c,s).replace("**","")
+        stable=s.get("stratified")
+        if stable and stable["centered_r"] is not None:
+            summary+=f" 按 {stable['column']} 去均值后 r = {stable['centered_r']:.6g}。"+("层内与总体方向相反。" if stable["opposite"] else "")
+        context["summary"]=summary
+        doc["summary"]=summary
+        for k in ("main_result","results","key_results","findings","answer","conclusion","method","groups","diagnostics","assumptions","sample_size","limitations","unit","group_stats","statistics","test","cleaning","input_id","sources","change_log"):
+            if k not in req or k in doc:continue
+            rule=req[k]
+            kind=rule.get("type") if isinstance(rule,dict) else rule
+            auto={"method":a["method"],"groups":s["groups"],"diagnostics":s["diagnostics"],"unit":s["unit"],
+                  "group_stats":s["groups"],"sample_size":s["n"],"test":s["test"],"assumptions":a["design"],
+                  "input_id":plan["input"],"sources":list(v["file"] for v in data["sources"].values()),"change_log":doc["changes"]}
+            if k in auto:doc[k]=auto[k]
+            elif k in ("answer","conclusion","findings","main_result","results","key_results","statistics"):
+                if kind=="array":doc[k]=[summary]
+                elif kind=="object" or isinstance(rule,dict) and rule.keys()-{"description","type","name"} or k in ("statistics","results","key_results","main_result") and kind!="string":
+                    doc[k]={"n":s['n'],"method":s['method'],**s["test"],"groups":s["groups"]}
+                else:doc[k]=summary
     if case and (type(case.get("case_id")) not in (str, int) or not text(case["case_id"])):
         problems.append("case.json 缺有效 case_id")
     if not case:
         doc.pop("case_id")
     fields = plan.get('fields', {})
-    need(isinstance(fields, dict) and not fields.keys() & {"case_id", "status", "issues", "changes", "source", "limitations", "evidence", "analysis", "environment", "artifacts"},
+    need(isinstance(fields, dict) and not fields.keys() & {"case_id", "status", "issues", "changes", "source", "limitations", "environment"},
          "reserved result field or invalid fields mapping")
 
     def resolve(x, path):
@@ -275,6 +288,9 @@ def contract_result(case, plan, data, results, env, root, issues):
             allowed = {role, "test." + role}
             if role == "input_n":
                 allowed.add("audit.input_n")
+            if pathref.startswith(("alternatives.","groups.","by_group.","welch_check.")) and "." in path:
+                if pathref.rsplit(".",1)[-1]==role:
+                    allowed.add(pathref)
             need(pathref in allowed, f"role mismatch at {path}: expected {role}, got {x}")
             if path.split(".")[-1].lower() in ("pairs", "n_pairs"):
                 need(endpoint.get("method") == "paired", "pair count requires paired method")
@@ -283,7 +299,7 @@ def contract_result(case, plan, data, results, env, root, issues):
         if ref.startswith("audit.") and ref.split(".")[1] in ("conflict_ids", "checked", "missing_ids", "extra_ids", "paired_missing"):
             if audit["mirror_state"] not in ("aligned", "unequal coverage"):
                 return None
-        verified = pathref.startswith("files.") or ref.startswith("audit.") or pathref == "input_n"
+        verified = pathref.startswith("files.") or ref.startswith(("audit.","inventory.")) or pathref in ("input_n","deliverables","quality","assumptions_list","changes")
         v = endpoint.get("versions") or {}
         if pathref in ("versions.min_difference", "versions.max_difference", "versions.spans_zero") and not v.get("applicable"):
             problems.append("无法确定来源选择范围 " + path + "，请核对样本、读数和两侧覆盖")
@@ -294,10 +310,9 @@ def contract_result(case, plan, data, results, env, root, issues):
             return None
         try:
             return value(context, ref)
-        except (KeyError, IndexError, TypeError) as e:
-            if problems:
-                return None
-            raise ValueError("unknown result binding " + path + " " + x) from e
+        except (KeyError, IndexError, TypeError):
+            problems.append("未解析 "+path+" 对应的 "+x+"，请查统计底稿或改 fields")
+            return None
     for k, v in fields.items():
         doc[k] = resolve(v, k)
     if not uncertain and results:
@@ -305,28 +320,21 @@ def contract_result(case, plan, data, results, env, root, issues):
             role = MAPPED.get(k.lower(), k.lower())
             if k.lower() in ("pairs", "n_pairs") and main["method"] != "paired":
                 continue
-            if role in ROLES and role in main and not main["issues"]:
+            if role in ROLES | {"mean","sd","median","q1","q3","ci","minimum","maximum","kept","excluded","order","exclusions"} and role in main and not main["issues"]:
                 doc[k] = main[role]
+            if role not in doc and k in ("figure","plot","chart","report","rows","table","code","sql"):
+                role={"chart":"figure","plot":"figure","table":"rows"}.get(k,k)
+                ref={"code":"solve.py","sql":"queries.sql"}.get(role,names.get(role))
+                if ref and (ref==names.get("report") or (root/ref).is_file()):doc[k]=ref
     if uncertain and main:
         doc["provisional"] = {"scope": "主表可读取的记录，未获最终确认", "analysis": {k: ctx["test"] for k, ctx in all_context.items()}}
     missing = ensure_contract(doc, req)
     if missing:
         problems.append("待确认结果字段 " + "、".join(missing))
-    contract = case.get("output_contract", {})
-    if not isinstance(contract, dict):
-        contract = {}
-    for name in paths:
-        p = under(root, name)
-        if name in (names.get("report"), "result.json"):
-            continue
-        if not p.is_file() or not p.stat().st_size:
-            problems.append("未生成要求的文件 " + name)
-        elif p.suffix == ".csv" and isinstance(contract.get(name), (dict, list)):
-            import csv
-            with p.open(encoding="utf-8-sig", newline="") as f:
-                cols = next(csv.reader(f), [])
-            if not all(isinstance(k, str) for k in contract[name]) or set(contract[name]) - set(cols):
-                problems.append("表头与约定不符 " + name)
+    from contract import shape, file_problems, validate_result
+    problems.extend(file_problems(root,shape(case)[1],skip={names.get("report"),"result.json"}))
+    doc["status"]="partial" if problems else "complete"
+    problems.extend(validate_result(case,doc))
     problems = list(dict.fromkeys(problems))
     doc["issues"] = problems
     doc["status"] = "partial" if problems else "complete"

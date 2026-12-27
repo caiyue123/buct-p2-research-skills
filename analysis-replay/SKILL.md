@@ -1,46 +1,41 @@
 ---
 name: analysis-replay
-description: "多步骤科研数据分析。读取真实表格、数据字典和 SQLite，按样本核对两份来源、清洗、统计检验、制图、撰写报告，追踪冲突对结论的影响，交付能换数据复跑的代码与证据。适合实验记录、统计复核和接管旧分析。"
+description: "从科研原表、数据字典和 SQLite 到可复算的统计结果、清洗表、图和报告。处理多步骤数据分析、跨表对账、统计复核、分组比较、相关回归及旧分析交接，追踪样本选择和来源分歧如何改变结论。"
 ---
 
-# 多步骤科研数据分析
+# 科研多步骤数据分析
 
-读真实任务、字典和原表。先确定样本键、组别顺序、单位、筛选、缺失码、重复处理和需要交付的文件。特别核对原表和数据库是同一批记录的不同版本、补充资料，还是不同批次。不得用记忆值、同名示例数据或预制答案替代输入。
-
-## 优先跑通原始数据
-
-S 表示本文件所在目录。Harbor 通常将它放在 /skills/weekly-skill。读 /input/task.md 和 /input/case.json，使用 /app/work，交付到 /app/output。常见工单先用一份计划生成可读初稿。程序生成中文报告、图、逐行账本、结果与可移交的 solve.py。使用新目录调试，最终用核实过的计划生成交付。
+读 /input/task.md、/input/case.json、字典与原件，按本次任务确定分析单元、目标、条件、来源优先级和交付物。平台先执行第一行。核实计划后用第二行生成结果、清洗表、图、报告和复跑程序。仅有 python3 时用它替换 python。
 
 ~~~sh
-python -B S/run.py inspect INPUT
-python -B S/run.py run plan.json INPUT OUTPUT WORK
-python -B S/run.py check OUTPUT INPUT
+python -B /skills/weekly-skill/run.py start
+python -B /skills/weekly-skill/run.py run /app/work/plan.json
 ~~~
 
-模拟独立试样的 plan.json 如下，按实物更换列名和依据。差值一律为 order 第一组减第二组。用 include 明确选择部分组。
+## 从本次原件写计划
 
-~~~json
-{"input":"measure.csv","key":"id","group":"arm","order":["A","B"],"y":"load","unit":"N","method":"welch","source":"字段说明第 2 节，载荷列","design":"每个编号是一份独立试样","limitations":"结论限本批试样","missing":{"load":[-99]}}
+计划是一个 JSON 对象。**若 start 给出 draft**，打开 /app/work 下这个文件，按 plan_evidence.quotes 核对原文。特别查筛选、分组、缺测和交付字段。完全符合时，直接把第二行末尾的计划路径换成该文件。有差异时另存 plan.json 补齐。没有草稿可从 source_options 取路径，按下列规则写 /app/work/plan.json。
+
+- input 写实际数据文件名，带后缀，相对输入目录。不要写工作区文件名。数据库另写 table 或只读 sql。无表头按字典给 header 列名数组。key 是记录编号列名，单表无编号用 `"row_id":true`。
+- y 是目标列名，unit 是它的单位。写明来源 source、独立性前提 design 和解释限制 limitations。相同读数可来自不同个体。异常值先标记。根据原文用 missing 指定缺测码、where 指定筛选。两者均以列名为键，值分别为缺测码数组和保留值数组。
+- method 必须符合委托和研究设计。仅描述用 describe。两独立组用 welch，给 group 和 order。order 第一项减第二项，比较部分组时 include 与 order 相同。配对用 paired，加 pair 指个体编号。
+- 多组用 anova 或 welch_anova，给 group。需要两两 Welch 和 Holm 时才设 `"pairwise":true`。两连续量用 pearson、spearman 或 linear，给 x 和 xunit，去掉 group、order。要比较总体和层内趋势，在 pearson 加 strata 指分层列。
+- 可缺标签用 LEFT JOIN，附表筛选写入 ON，用 population 对名册。核查旧列与别名。另看标签完整子集用 observed_only。同批来源有共享编号用 mirror，无共享编号用 inventory 核对字段组合和次数，不能直接叠加。去重对照和复测见[配方](recipes.md)。
+
+[七行完整例子](guide.md)供练习。实际调用只沿用结构。按 start 的 result_paths 对照原始 output_contract，逐项保留要求的字段和 case_id。按需用 fields 绑定计算路径、columns 指定交回列、files 调整文件名。[字段表](recipes.md#常用字段)列出可用路径。
+
+## 核对后交付
+
+先打开 /app/output 的 result.json、报告、图和表，核对各项要求、分母、方向、单位和区间。在平台从原件重算，抽查主估计。第三行可换到新目录复跑，已有目录请换名。
+
+~~~sh
+python -B /skills/weekly-skill/run.py check /app/output /input
+python -B /skills/weekly-skill/run.py explain /app/output
+python -B /app/output/solve.py /input /app/work/out2 /app/work/work2
 ~~~
 
-## 选择计划字段
+本地以 S、INPUT、OUTPUT、WORK 代指本目录、原件、空输出目录和工作区。用 `python -B S/run.py start INPUT WORK` 和 `python -B S/run.py run plan.json INPUT OUTPUT WORK`。抽查原始记录用 `python -B S/run.py trace OUTPUT 编号`，填入实际编号。
 
-| 问题 | 最少需要改什么 |
-|---|---|
-| 多组均值 | method 填 anova 或 welch_anova。若指定全部两两 Welch 与 Holm，加 `"pairwise":true,"alpha":0.01` 等实际阈值，组对用 `$pairwise` |
-| 两个连续变量 | 去掉 group 和 order。指定 x、xunit、y、unit。按问题选 spearman、pearson 或 linear，拟合会附残差图及逐点诊断 |
-| 只取某时点 | `"where":{"day":[28]}` 按数值核对，`["028"]` 按文本。按条件取样前先核对全表 |
-| 两份对应记录 | mirror 指定另一文件、键和字段。单位换算用 scale 和 atol。额外测量列可显式给 type 为 number。只有字典明确才指定 authority 为 primary |
-| 关联可选资料 | 以名册为主，筛选辅助表的条件放入 LEFT JOIN 的 ON 中。population 查名册并核对键和频次。纳入后标签缺失可取 `$blanks.label` |
+失败看 WORK/run.json。partial 时按 evidence.json 和 issues 核实并说明缺口。原件未变可用 `python -B S/run.py revise PLAN INPUT OUTPUT WORK` 在完整订正后归档旧稿，否则向新目录 run。超出范围只补所缺步骤，随附代码。自写分析也能用 `python -B S/contract.py INPUT OUTPUT` 查结构，仍须核实科学含义。
 
-交付字段可直接用 `"fields":{"estimate":"$test","used":"$n"},"columns":{"sample":"id","value":"y"},"files":{"rows":"data/units.csv","figure":"chart.png","report":"analysis.md"}`。按实际要求调整，原 case_id 自动保留。具体见以下短例。
-
-- [按原工单适配](recipes.md)含可直接调用的 Python 入口、交付字段、配对宽表、复测、多终点、同批次双来源和单位换算。对照 output_contract 逐项检查。若调用方要求另写入口，在入口里调用 run.run 即可。
-- [完整小例与取数](guide.md)涵盖 CSV、Excel、JSON、SQLite、主键、缺测、只读查询与恢复。主表和镜像不叠加。无优先依据时保留争议并给出可支持的部分。
-- [方法与边界](methods.md)涵盖描述、独立或配对检验、方差分析、相关、回归、多重比较和敏感性。按照设计与工单选方法，不能从显著性反推清洗规则。缺乏依据时先给描述。
-
-## 交付前
-
-逐项核实结果要求，打开 result.json、report.md 和图，检查分母、单位、方向、图点、区间与术语。查看 flow.csv 和 ledger.csv，用 `python -B S/run.py trace OUTPUT 编号` 追踪一条会改变结论的记录。用 `python -B OUTPUT/solve.py INPUT NEW_OUTPUT NEW_WORK` 换路径复算。保留已有成果。失败先看 WORK/run.json 的阶段和具体原因。部分结果须说明哪些结论待定及需要补齐什么。
-
-工单超出覆盖范围时，仅对未覆盖的部分补程序，按需调用 [独立核验工具](methods.md#自写脚本) 或读取函数。入口一并带齐查询、必要依赖和复核证据。不要把字段存在性检查当成科研判断。
+[依赖与恢复](guide.md) · [统计方法与限制](methods.md)

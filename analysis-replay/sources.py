@@ -176,9 +176,27 @@ def dbread(p, spec):
         return [s[0] for s in cur.description], list(cur), {"sql": sql, "params": params, "sqlite": sqlite3.sqlite_version}
 
 
+def legacy_engine(p):
+    """Use the restricted offline reader only for a missing package, never to override an xlrd error."""
+    try:
+        import xlrd
+    except ModuleNotFoundError as exc:
+        if exc.name!="xlrd":raise
+        from biff_values import read_tables
+        try:return None,read_tables(p)
+        except ValueError as err:raise Gap("xlrd unavailable. "+str(err)) from err
+    return xlrd,None
+
+
 def legacy_workbook(p, spec):
     """Read only the selected sheet from a trusted values-only BIFF workbook."""
-    import xlrd
+    xlrd,data=legacy_engine(p)
+    if data is not None:
+        names=list(data)
+        sheet=spec.get("sheet") or (names[0] if len(names)==1 else None)
+        need(sheet in data, "choose sheet: " + str(names))
+        cells=data[sheet]
+        return (cells[0] if cells else []),cells[1:],sheet,"built-in BIFF8"
     try:
         book = xlrd.open_workbook(str(p), on_demand=True)
     except (xlrd.XLRDError, ValueError, IndexError) as exc:
@@ -202,7 +220,7 @@ def legacy_workbook(p, spec):
                 return int(c.value)
             return c.value
         cells = [[get(c) for c in sh.row(i)] for i in range(sh.nrows)]
-        return (cells[0] if cells else []), cells[1:], sheet
+        return (cells[0] if cells else []), cells[1:], sheet, "xlrd"
     finally:
         book.release_resources()
 
@@ -233,7 +251,7 @@ def table(root, spec):
             header = list(dict.fromkeys(k for r in records for k in r))
             rows = [[r.get(k) for k in header] for r in records]
         elif ext == ".xls":
-            header, rows, meta["sheet"] = legacy_workbook(p, spec)
+            header, rows, meta["sheet"], meta["reader"] = legacy_workbook(p, spec)
             meta["values_only"] = "BIFF cached values only: verify formulas and display formats independently"
         elif ext == ".xlsx":
             import openpyxl
@@ -310,14 +328,26 @@ def profile(root):
             elif ext in DB:
                 with closing(database(p)) as c:
                     names = [t[0] for t in c.execute("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")]
-                    item["tables"] = {t: {"rows": c.execute("SELECT COUNT(*) FROM " + quote(t)).fetchone()[0],
-                                          "columns": [[v[1], v[2]] for v in c.execute("PRAGMA table_info(" + quote(t) + ")")]} for t in names}
+                    item["tables"]={}
+                    for t in names:
+                        cols=list(c.execute("PRAGMA table_info("+quote(t)+")"))
+                        item["tables"][t]={"rows":c.execute("SELECT COUNT(*) FROM "+quote(t)).fetchone()[0],
+                            "columns":[[v[1],v[2]] for v in cols],
+                            "primary_key":[r[1] for r in sorted(cols,key=lambda z:z[5]) if r[5]],
+                            "references":[{"from":x[3],"table":x[2],"to":x[4]} for x in c.execute("PRAGMA foreign_key_list("+quote(t)+")")]}
+                    item["views"]=[r[0] for r in c.execute("SELECT name FROM sqlite_schema WHERE type='view' ORDER BY name")]
             elif ext == ".xlsx":
                 import openpyxl
                 with closing(openpyxl.load_workbook(p, read_only=True)) as book:
                     item['sheets'] = {sh.title: {"rows_including_header": sh.max_row, "first_row": [scalar(c.value) for c in next(sh.iter_rows(), [])][:80]} for sh in book}
             elif ext == ".xls":
-                import xlrd
+                xlrd,data=legacy_engine(p)
+                if data is not None:
+                    item["reader"]="built-in BIFF8"
+                    item["sheets"]={k:{"rows_including_header":len(v),"first_row":v[0][:80] if v else []}
+                                    for k,v in data.items()}
+                    continue
+                item["reader"]="xlrd"
                 book = xlrd.open_workbook(str(p), on_demand=True)
                 try:
                     item["sheets"] = {}
@@ -327,11 +357,14 @@ def profile(root):
                 finally:
                     book.release_resources()
             elif ext in (".csv", ".tsv", ".data", ".jsonl", ".ndjson") and p.stat().st_size <= 20_000_000:
-                with p.open("r", encoding="utf-8-sig", newline="") as fh:
-                    header = next(csv.reader(fh, delimiter="\t" if ext == ".tsv" else ","), [])
-                if any(dec(h) is not None for h in header):
-                    item["inspect_header"] = "first record includes numeric labels, verify header and supply names if absent"
-                    item["first_record"] = header[:50]
+                if ext in (".csv",".tsv",".data"):
+                    with p.open("r", encoding="utf-8-sig", newline="") as fh:
+                        reader=csv.reader(fh,delimiter="\t" if ext==".tsv" else ",",strict=True)
+                        header=next(reader,[])
+                        if any(dec(h) is not None for h in header):
+                            item["inspect_header"]="首行含数字。查字典核实是否有表头，无表头时必须按原顺序给 header 列名数组。"
+                            item["first_record"]=header[:50]
+                            item["if_no_header"]=1+sum(bool(row) for row in reader)
                 rows, meta = table(root, {"input": name})
                 item.update(n=len(rows), columns={})
                 for k in meta['columns']:

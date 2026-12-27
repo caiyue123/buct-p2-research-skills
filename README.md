@@ -7,7 +7,7 @@
 | [科研数据清洗](aggregate-clean/SKILL.md) | 按原单位识别缺失码，分别还原存储倍率和物理单位，核对舍入前冲突与逐格去向 | [合成示例](aggregate-clean/example/series/plan.json) · [规则](aggregate-clean/rules.md) · [方法与验证](aggregate-clean/SUBMISSION.md) |
 | [统计分析与结果解读](unitwise-stats/SKILL.md) | 从独立对象和原始读数重算差值、区间、分组相关与多重比较 | [计算示例](unitwise-stats/methods.md) · [适用范围与对照](unitwise-stats/SUBMISSION.md) |
 | [科研数据可视化](evidence-plots/SKILL.md) | 从图中读数追溯原始记录，核对换表后的统计与印刷尺寸 | [绘图配置与示例](evidence-plots/guide.md) |
-| [多步骤数据分析](analysis-replay/SKILL.md) | 逐条核对来源、样本与图点，判断争议读数会否改变组差方向 | [最小示例](analysis-replay/guide.md) · [按任务配置](analysis-replay/recipes.md) |
+| [多步骤数据分析](analysis-replay/SKILL.md) | 从原件核对样本、还原一个估计，比较分层和样本选择的影响 | [七行练习](analysis-replay/guide.md) · [按任务配置](analysis-replay/recipes.md) |
 | [系列图一致性](series-style/SKILL.md) | 素材与插槽、箭头方向和复用计划 | [验证](series-style/SUBMISSION.md) |
 | [科研图标签校对](figure-label-guard/SKILL.md) | 局部差异、保护区与逐字回读 | [验证](figure-label-guard/SUBMISSION.md) |
 | [论文转学术 PPT](paper-to-talk/SKILL.md) | 逐页主张与原文、原生表格、讲稿和实际导出画面 | [制稿手册](paper-to-talk/session.md) · [改稿示例](paper-to-talk/craft.md) |
@@ -52,19 +52,28 @@ python -B unitwise-stats/verify.py out2 in
 
 ### 复算一份科研记录
 
-[多步骤数据分析](analysis-replay/SKILL.md)用一个计划连接原表、只读 SQLite、统计、图表与中文报告。它能按编号追溯读数、去留原因和图点。两份材料有分歧时，先查签发依据，再判断哪些读数足以让两组均值差反向。来源选择的影响和抽样置信区间分别报告。
+[多步骤数据分析](analysis-replay/SKILL.md)从科研表格和 SQLite 生成清洗表、统计结果、图、报告和复跑代码。可以沿着一个结果字段回到各行计算项，也能查到一条测量为何被排除。原表与转录库没有共同编号时，按指定单位和精度对照各组合的出现次数。
 
-按[最小示例](analysis-replay/guide.md)安装依赖，创建 `INPUT/measure.csv`，把[入口里的 JSON](analysis-replay/SKILL.md)存为仓库根目录的 `plan.json`。在根目录使用新的输出路径。
+先按[使用说明](analysis-replay/guide.md)安装依赖，在仓库根目录运行下列练习。目录 tutorial、coating、copies、trial 和 annotated 须尚不存在。
 
-```sh
-python -B analysis-replay/run.py inspect INPUT
-python -B analysis-replay/run.py run plan.json INPUT OUTPUT WORK
-python -B analysis-replay/run.py check OUTPUT INPUT
-python -B analysis-replay/run.py trace OUTPUT 07
-python -B OUTPUT/solve.py INPUT FRESH NEW_WORK
-```
+~~~sh
+python -B analysis-replay/example.py tutorial
+python -B analysis-replay/run.py explain tutorial/output difference
+python -B analysis-replay/run.py trace tutorial/output 07
+python -B analysis-replay/run.py check tutorial/output tutorial/input
+python -B analysis-replay/example.py coating --method
+python -B analysis-replay/example.py copies --copies
+python -B analysis-replay/join_example.py trial
+python -B analysis-replay/join_example.py annotated --complete-tags
+~~~
 
-示例共 7 条记录。编号 07 的载荷是约定缺失码，保留在记录表，6 条有效记录进入比较，A 减 B 为 3 N。将原表示例中 01 的载荷由 8 改为 11 后，用交付的 `solve.py` 在另一个新目录复算，差值变为 4 N。对照 `report.md`、`ledger.csv` 和 `figure.png` 检查变化。实际研究请重新核实键、单位、检验前提和缺失码。[方法范围](analysis-replay/methods.md)和[复核记录](analysis-replay/SUBMISSION.md)说明了结论的适用条件。
+第一份虚构练习先识别反向初稿，再归档和修正。七条记录中，编号 07 的载荷为字典声明的缺测码 −99，其余六条纳入比较。将 tutorial/output/terms.csv 的 term 列求和，可得到 A 减 B 的差值 3 N。用另一份读数重新运行交付程序，差值更新为 4 N。可分别打开 tutorial/output 和 tutorial/second-output 下的报告、清洗表和图。coating 与 copies 分别展示相同的 p 值为何可能回答不同问题，以及逐列分布完全相同的两张表怎样产生相反的相关方向。打开对应目录的 comparison.json 即可核对。
+
+已有候选稿时，按[接手说明](analysis-replay/guide.md#接手已有单表草稿)读原文，再用 `python -B analysis-replay/run.py start tutorial/input trial-work` 和 `python -B analysis-replay/review_plan.py --input tutorial/input --work trial-work --output trial-result` 试用文件核对。选择新的工作和输出目录。先查组序、缺测与交付要求，通过后才在后一条命令末尾加 `--use-reviewed`，由程序采用刚才核实的参数并复算。
+
+[关联实验](analysis-replay/guide.md#同一份登记册的四个查询)在同一登记册上运行四个查询，再给缺少标签的试件补标签。对照 trial 与 annotated 中的 comparison.json。留心 04 是否被漏掉，01 和 03 有没有被调换。
+
+实际研究需按[字段与取数配方](analysis-replay/recipes.md)重新核实单位、编号、方法和缺失规则。[方法边界](analysis-replay/methods.md)与[实测说明](analysis-replay/SUBMISSION.md)列出可独立检查的内容。
 
 ### 试做一份学术报告
 

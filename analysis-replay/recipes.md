@@ -23,6 +23,68 @@ if __name__ == "__main__":
 - 例如 `"fields":{"sample":{"n":"$n","distinct":"$distinct_pairs"},"estimate":"$test","axis_unit":"$unit"}`。分组统计可取 `$groups` 或 `$groups.0.mean`，各终点按 `$all.终点名.test` 取整组统计。
 - 例如 `"columns":{"sample_id":"id","cohort":"group","concentration":"y"},"files":{"rows":"clean.csv","figure":"fig/main.pdf"}`。列选择 raw.原始列、mirror.镜像原始列 均按键定位，只适用于一条记录对应一个分析点。汇总后取 id、group、y、lines。保留文本键前导零。
 
+### 单终点的交付字段
+
+委托若规定了字段结构，程序会将能确认的嵌套映射写进交回的 plan.json。例如 estimate 要求 difference、p_value、ci_low、ci_high 时，以下映射会指向相同分析的主估计、双侧概率和区间端点。
+
+~~~json
+{"fields":{"estimate":{"difference":"$difference","p_value":"$p","ci_low":"$low","ci_high":"$high"}}}
+~~~
+
+sample 里的 input_n、kept、excluded、observations、n 分别是原始记录数、纳入记录数、排除记录数、参与统计的观测数和分析单位数。cleaning 还可以取 flow、exclusions、blanks。quality_checks 要求对象时可回填逐列缺失数、重复情况、核验文件和分析问题。缺测码计入 missing_counts，空单元格另计 blank_counts，两者会重叠。artifacts 要求字符串数组时返回实际文件路径。
+
+列名清单只会自动选取明确的分析角色和同名原始列，限未汇总的逐行表。委托有重命名、保留位数、单位变换或其他要求时要检查并明确配置。fields 和 columns 中已给的配置优先。同一名称可能对应不同指标，例如单独要求数值 estimate 时须先查清定义。看 evidence.json 中的 bindings、报告和交付结构，确认字段所属终点及分母。额外步骤见文末。
+
+## 核对和敏感性
+
+只选本次委托适用的片段，并与主计划合在一个 JSON 对象中。下例均为虚构字段。
+
+### 两个导出文件没有共同编号
+
+当且仅当两边代表同一批记录时，按字典挑出可比的字段。第二侧先乘 scale 再加 offset，主表侧可指定 primary_scale 和 primary_offset。两边按 decimals 取最接近的十进制值，正中按末位取偶。例如要按整数毫克核库，主表为克时指定 primary_scale 为 1000 及 decimals 为 0。主分析保留原精度。不要用行号强行对应。
+
+~~~json
+{
+ "inventory":{"input":"archive.db","table":"exported","authority":"primary",
+   "basis":"登记簿为签署原件。仓库读数为毫克，比较时按克保留三位小数",
+   "fields":{"batch":"lot","dose_g":{"column":"mass_mg","scale":0.001,"decimals":3},"day":{"column":"d"}}},
+ "unique_by":"*",
+ "fields":{"coverage":{"matched":"$inventory.matched","missing":"$inventory.missing","extra":"$inventory.extra"},
+           "deduplicated":{"n":"$alternatives.unique.n","r":"$alternatives.unique.r"}}
+}
+~~~
+
+字符串简写按文本原值核对。对象默认按数值，可以写 type 为 text。每种组合匹配次数取两边较小者。missing 表示第二边少的次数，extra 表示第二边多的次数。差异、两侧次数与逻辑行见 inventory.csv，无法从中恢复样本间对应关系。若没有优先依据，authority 留空不写，差异待核。镜像与频次核对二选一，均不会把两侧当成新观测。
+
+unique_by 的星号比较除键外所有原始字段，亦可给明确列名数组，必须包含 x、y 和分组中的适用列。按原始记录值作比较，文本 7.0 和 7 不合并。只用于另算各取首次的影响，主分析保留不同编号。可取 n、value、delta 和与方法对应的量，如 r 或 difference。另算减主分析为 delta。
+
+### 登记册与可选注释
+
+~~~json
+{
+ "input":"study.sqlite","key":"id",
+ "sql":"SELECT a.id,a.arm,a.load,b.note FROM registry a LEFT JOIN tags b ON a.id=b.id AND b.accepted=1 ORDER BY a.id",
+ "population":{"sql":"SELECT id FROM registry ORDER BY id","basis":"登记册每个试样一条"},
+ "observed_only":"note",
+ "fields":{"enrolled":"$input_n","without_note":"$blanks.note",
+           "change":"$alternatives.observed.delta","test":"$test"}
+}
+~~~
+
+同一编号有多个有效标签须先确认粒度和取舍规则。只计纳入者未填的字段用 blanks。observed_only 另算该列或多列齐全的子集，不能据此认定缺失随机。差值要结合样本构成解释。observed_only 和 unique_by 只适用于一条原始记录对应一个独立分析点的终点。
+
+### 总体关联与分层
+
+~~~json
+{
+ "input":"assay.csv","key":"id","method":"pearson","x":"time","xunit":"s","y":"length","unit":"mm",
+ "strata":"site","fields":{"raw":{"n":"$n","r":"$r","p":"$p"},"by_site":"$stratified.by_group",
+ "centered":"$stratified.centered_r"},"columns":{"id":"id","time":"x","length":"y","site":"raw.site"}
+}
+~~~
+
+两变量在同一批完整观测内分别减去本层均值，合并余量求相关。原始值、分层、余量见 strata.csv。分层相关和去均值量均只作描述。查表中每层的样本数、范围和斜率，并看图判断层内是否同向、层间范围是否重叠。若没有分层依据，勿按结果搜索能使符号反转的切点。
+
 ## 配对和复测
 
 对同一物体的两次测量，指定 pair 和两组顺序。设 `"row_unit":"pairs"`，即可同时生成配对图、按记录的 ledger.csv 和每对一行的 rows.csv。first、second、difference 按 order 取值。first_id 与 second_id 可追溯原记录。需要留一诊断时加 sensitivity。

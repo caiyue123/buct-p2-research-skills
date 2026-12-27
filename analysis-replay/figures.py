@@ -41,15 +41,28 @@ def display(a, c, fonts):
         glyphs.update(ft2font.FT2Font(file).get_charmap())
     mapping = {}
 
-    def fit(v, code, n=27):
+    def fit(v, code, n=27, substitute=""):
         if len(v) <= n and all(ord(t) in glyphs and t.isprintable() for t in v):
             return v
+        compact=substitute.replace("_"," ")
+        if (compact and compact not in mapping and len(compact)<=n and
+                all(ord(t) in glyphs and t.isprintable() for t in compact)):
+            mapping[compact]=v
+            return compact
         mapping[code] = v
         return code
-    y = fit(a.get("ylabel") or a["y"], "Y")
-    x = fit(a.get("xlabel") or a.get("x") or a.get("group") or "", "X")
-    unit = fit(a["unit"], "Unit Y", 18)
-    xunit = fit(a.get("xunit") or "", "Unit X", 18)
+    symbols={"天":"days","日":"days","小时":"h","分钟":"min","秒":"s","毫秒":"ms","克":"g","千克":"kg","毫克":"mg",
+             "米":"m","毫米":"mm","厘米":"cm","升":"L","毫升":"mL","牛顿":"N","兆帕":"MPa","千帕":"kPa",
+             "千克/立方米":"kg/m³","摄氏度":"°C","无量纲":"dimensionless","无单位":"unitless",
+             "原值":"as recorded","原值尺度":"as recorded","原始尺度":"original scale"}
+    for t in ("未知","未注明","未提供","未标注","未说明","单位未提供","未提供单位","未注明单位","单位未知"):
+        symbols[t]="unit unspecified"
+    xfield=a.get("x") or a.get("group") or ""
+    y = fit(a.get("ylabel") or a["y"],"Y",substitute=a["y"])
+    x = fit(a.get("xlabel") or xfield,"X",substitute=xfield)
+    unit = fit(a["unit"], "Unit Y", 18, symbols.get(a["unit"],""))
+    xraw=a.get("xunit") or ""
+    xunit = unit if xraw==a["unit"] else fit(xraw,"Unit X",18,symbols.get(xraw,""))
     names = [fit(g, "Group " + str(i), 28) for i, g in enumerate(c["order"], 1)]
     if len(set(names)) < len(names):
         names = ["Group " + str(i + 1) for i in range(len(c["order"]))]
@@ -121,6 +134,11 @@ def group_plot(ax, c, s, a, l, letter):
     return proof
 
 
+def alternative_points(s):
+    return [dict(rule=k,n=z["n"],value=z["value"]) for k,z in s.get("alternatives",{}).items()
+            if k in ("observed","unique") and z.get("metric")=="difference" and z["removed_ids"]] if not s["provisional"] else []
+
+
 def comparison(ax, c, s, a, l, letter, disputed=False):
     theme(ax)
     ax.axvline(0, color=LINE, lw=.85, ls=(0, (3, 3)))
@@ -144,6 +162,17 @@ def comparison(ax, c, s, a, l, letter, disputed=False):
         need(list(interval.get_xdata()) == [lo, hi] and point.get_xdata()[0] == est, "contrast coordinates differ")
         title = f"Mean difference  ·  {ci:g}% CI"
         txt = f"{est:.4g}  [{lo:.4g}, {hi:.4g}]"
+        other=alternative_points(s)
+        if other:
+            ticks=[textwrap.fill(" − ".join(names),23)]
+            for i,z in enumerate(other,1):
+                label="Complete subset" if z["rule"]=="observed" else "Distinct subset"
+                ticks.append(f"{label} (n={z['n']})")
+                obj,=ax.plot(z["value"],-i,"D",ms=5.3,mfc="white",mew=1.1,mec=COLORS[1])
+                need(obj.get_xdata()[0]==z["value"],"sensitivity coordinate differs")
+            ax.set_yticks(list(range(0,-len(ticks),-1)),ticks)
+            ax.set_ylim(-len(other)-.55,.6)
+            title=f"Difference  ·  {ci:g}% CI for primary"
     ax.set_title(letter + title, loc="left", pad=9)
     ax.set_title(txt, loc="right", fontsize=8, fontweight="normal", pad=9)
 
@@ -289,8 +318,63 @@ def scatter(ax, c, s, a, l):
     ax.set_ylabel(l["y"], labelpad=8)
     ax.set_title(f"Observations  ·  n = {len(c['values']):,}", loc="left", pad=11)
     msg = f"{len(coords):,} locations   ·   Area ∝ count" if max(counts) > 1 else "One point per observation"
+    coef={"pearson":"r","spearman":"rho"}.get(a["method"])
+    if coef in t and not s.get("provisional"):
+        symbol="ρ" if coef=="rho" else "r"
+        msg=f"{symbol} = {t[coef]:+.3f}      "+msg
     ax.set_title(msg, loc="right", pad=11, fontsize=8, fontweight="normal")
     return [dict(x=x, y=y, count=len(groups[x, y]), ids=sorted(groups[x, y])) for x, y in coords], line
+
+
+def layered(left,right,c,s,l):
+    """Show how the marginal regression compares with independent per-stratum fits on the same axes."""
+    from matplotlib.lines import Line2D
+    from collections import Counter
+    data=s["stratified"]
+    points=c["strata"]
+    scale=17 if len(points)<360 else 9
+    def layer(ax,rows,color,marker):
+        xy=Counter((v["x"],v["y"]) for v in rows)
+        coords=sorted(xy)
+        sizes=[scale*xy[p] for p in coords]
+        art=ax.scatter(*zip(*coords),s=sizes,c=color,marker=marker,linewidth=.25,edgecolor="white",alpha=.67,zorder=3)
+        need(np.array_equal(art.get_offsets(),coords) and np.array_equal(art.get_sizes(),sizes),"stratum plot differs from source")
+    for ax in [left,right]:
+        theme(ax);ax.grid(axis="y",lw=.45,alpha=.23,zorder=0)
+        ax.set_xlabel(l["x"]);ax.set_ylabel(l["y"] if ax==left else "")
+        ax.tick_params(labelsize=8)
+    layer(left,points,"#657E91","o")
+    xx=np.array([min(v["x"] for v in points),max(v["x"] for v in points)])
+    mx=math.fsum(v["x"] for v in points)/len(points)
+    my=math.fsum(v["y"] for v in points)/len(points)
+    left.plot(xx,my+data["pooled_slope"]*(xx-mx),lw=1.65,c=INK,zorder=4)
+    handles=[]
+    symbols=["o","^","s","D","P","v"]
+    for j,g in enumerate(data["summary"]):
+        rows=[v for v in points if v["group"]==g["group"]]
+        col=COLORS[j];mark=symbols[j]
+        layer(right,rows,col,mark)
+        if g["slope"] is not None:
+            x=np.array([g["x_min"],g["x_max"]])
+            right.plot(x,g["y_mean"]+g["slope"]*(x-g["x_mean"]),lw=1.55,c=col,zorder=4)
+        label=g["group"]
+        if not label.isascii() or len(label)>22 or any(ord(ch)<32 for ch in label):
+            label="Stratum "+str(j+1)
+            l["mapping"][label]=g["group"]
+        r="n/a" if g["r"] is None else f"{g['r']:+.3f}"
+        handles.append(Line2D([],[],color=col,marker=mark,lw=1.4,markersize=4.2,label=f"{label}   n={g['n']}   r={r}"))
+    for getter,setter in [("get_xlim","set_xlim"),("get_ylim","set_ylim")]:
+        a,b=map(lambda k:getattr(k,getter)(),[left,right])
+        for ax in (left,right):getattr(ax,setter)(min(a[0],b[0]),max(a[1],b[1]))
+    left.set_title("a   Pooled",loc="left",pad=10)
+    left.set_title(f"n={len(points)}    r={data['pooled_r']:+.3f}",loc="right",fontsize=8,fontweight="normal",pad=10)
+    right.set_title("b   By stratum",loc="left",pad=10)
+    right.set_title(f"Centered r={data['centered_r']:+.3f}",loc="right",fontsize=8,fontweight="normal",pad=10)
+    right.legend(handles=handles,loc="upper left",bbox_to_anchor=(0,-.19),borderaxespad=0,frameon=False,fontsize=8,handletextpad=.7)
+    left.text(0,-.20,"Area indicates coincident measurements.\nLines show trends over observed ranges.",transform=left.transAxes,ha="left",va="top",fontsize=8,color=TEXT,linespacing=1.5)
+    g=defaultdict(list)
+    for r in points:g[(r['x'],r['y'])].append(r['id'])
+    return [dict(x=x,y=y,count=len(ids),ids=sorted(ids)) for (x,y),ids in sorted(g.items())]
 
 
 def diagnostic_panels(left, right, records, l):
@@ -365,10 +449,15 @@ def _render(target, c, s, a, require_matplotlib_panel_alignment):
         long_labels = max(map(len, l["group_labels"])) > 11
         lower = max(1.0, len(contrasts) * (.58 if long_labels else .36))
     regression = bool(s.get("model_rows"))
+    if extra and not many and alternative_points(s):
+        lower=max(lower,.74+.37*len(alternative_points(s)))
+    stratified=bool(s.get("stratified") and s["stratified"].get("centered_r") is not None and len(s["stratified"]["summary"])<=len(COLORS))
     if regression:
         lower = 1.72
     if paired or detailed:
         h = max(3.1, n * .158 + 1.0) if l["short_ids"] and n <= 36 else 3.65
+    elif stratified:
+        h=4.0+.19*len(s["stratified"]["summary"])
     elif assoc:
         h = 3.98 if regression else 4.45
     else:
@@ -388,7 +477,7 @@ def _render(target, c, s, a, require_matplotlib_panel_alignment):
         fit = None
         diagnostics = []
         try:
-            twocol = paired or detailed
+            twocol = paired or detailed or stratified
             kw = {"height_ratios": [max(1.38, h - 1), lower]} if extra or regression else {}
             gs = fig.add_gridspec(2 if extra or regression else 1, 2 if twocol or regression else 1, **kw)
             if paired:
@@ -397,6 +486,9 @@ def _render(target, c, s, a, require_matplotlib_panel_alignment):
             elif detailed:
                 layout = "alternatives"
                 proof = disputed([fig.add_subplot(gs[0, j]) for j in range(2)], c, s, a, l)
+            elif stratified:
+                layout="scatter"
+                proof=layered(fig.add_subplot(gs[0,0]),fig.add_subplot(gs[0,1]),c,s,l)
             elif assoc:
                 layout = "scatter"
                 upper = fig.add_subplot(gs[0, :])
@@ -453,5 +545,7 @@ def _render(target, c, s, a, require_matplotlib_panel_alignment):
     return dict(provisional=s.get("provisional", False), variable=a["y"], unit=a["unit"], x=a.get("x"), xunit=a.get("xunit"),
                 groups=c["order"], drawn_n=len(c["values"]), marks=proof, panels=rects, layout=layout,
                 displayed=l, paired_changes=pairs_data, group_intervals=group_intervals, fit=fit, diagnostics=diagnostics,
+                stratified=c.get("strata") if stratified else None,
+                alternative_points=alternative_points(s) if extra and not uncertain and not many else [],
                 interval=s["test"] if extra and not uncertain and not many else None,
                 source_extremes=[v["min_difference"], v["max_difference"]] if uncertain else None)

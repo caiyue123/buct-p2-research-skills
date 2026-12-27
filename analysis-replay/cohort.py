@@ -40,8 +40,12 @@ def sentinel_hints(root, plan, raw, quantities, codes):
     names = {"dictionary.md", "task.md"}
     if (root / "case.json").is_file():
         doc = read(root / "case.json")
-        if isinstance(doc.get("dictionary"), str):
-            names.add(doc["dictionary"])
+        from scope import dictionary_name
+        if dictionary_name(doc):
+            names.add(dictionary_name(doc))
+        for k in ("question","dictionary","data_dictionary","task"):
+            if isinstance(doc.get(k),str):
+                docs["case.json#"+k] = doc[k]
     for name in sorted(names):
         p = under(root, name)
         try:
@@ -62,9 +66,13 @@ def sentinel_hints(root, plan, raw, quantities, codes):
                 value = dec(token)
                 if value is None:
                     continue
-                if any(missing(token, v, True) for v in codes.values()):
-                    continue
-                hits = [field for field in sorted(quantities) if field in raw[0] and any(dec(r[field]) == value for r in raw)]
+                hits = [field for field in sorted(quantities) if field in raw[0]
+                        and not missing(token, codes.get(field, []), True) and any(dec(r[field]) == value for r in raw)]
+                before = re.split(r"[。；;\n]",body[max(match.start()-80,0):match.start()])[-1]
+                mentioned = [k for k in raw[0] if re.search(r"(?<![a-zA-Z0-9_])"+re.escape(k)+r"(?![a-zA-Z0-9_])",before)]
+                if len(mentioned)==1 and mentioned[0] in codes and mentioned[0] not in hits:
+                    if re.search(re.escape(mentioned[0])+r"\s*(?:列)?(?:的|中|[:：])\s*$",before):
+                        continue
                 if hits:
                     hints.append({"document": name, "line": body.count("\n", 0, match.start()) + 1,
                                   "statement": match.group(0), "code": token, "check": hits})
@@ -92,7 +100,7 @@ def reconcile(root, plan):
     hints = sentinel_hints(root, plan, raw, numeric, codes)
     if "missing_basis" in plan:
         need(isinstance(plan["missing_basis"], str) and text(plan["missing_basis"]), "give missing_basis")
-    if hints and not plan.get("missing_basis"):
+    if hints and not plan.get("missing_basis") and not plan.get("confirm",{}).get("missing"):
         h = hints[0]
         issues.append(f"{h['document']} 第 {h['line']} 行提到 {h['statement']}，实测列有该值但计划未声明。核对 missing 或说明 missing_basis")
     sources = {"primary": meta}
@@ -141,6 +149,9 @@ def reconcile(root, plan):
     conflicts = []
     comparisons = []
     result = dict(records=records, audit=audit, sources=sources, issues=issues, conflicts=conflicts, comparisons=comparisons, columns=list(names), mirror_rows=[])
+    if "inventory" in plan:
+        from scope import multiset
+        multiset(root, plan, result)
     if "mirror" not in plan:
         return result
     m = plan["mirror"]
@@ -272,8 +283,8 @@ def reconcile(root, plan):
     return result
 
 
-ENDPOINT = "name method x y unit xunit xlabel ylabel group order include pair subject aggregate bounds where design limitations title alpha sensitivity pairwise invalid".split()
-OPTIONS = READ + ENDPOINT + " source key row_id duplicates population mirror analyses family missing missing_basis fields columns files row_unit".split()
+ENDPOINT = "name method x y unit xunit xlabel ylabel group order include pair subject aggregate bounds where design limitations title alpha sensitivity pairwise invalid strata unique_by observed_only diagnose".split()
+OPTIONS = READ + ENDPOINT + " source key row_id duplicates population mirror inventory confirm analyses family missing missing_basis fields columns files row_unit".split()
 ASSOC = {"pearson", "spearman", "linear"}
 GROUPS = {"welch", "paired", "anova", "welch_anova"}
 
@@ -325,9 +336,18 @@ def endpoints(p):
         for k in ("title", "xlabel", "ylabel", "xunit", "group", "x", "pair", "subject"):
             if k in a:
                 need(isinstance(a[k], str) and text(a[k]), "need text for " + k)
-        for k in ("sensitivity", "pairwise"):
+        for k in ("sensitivity", "pairwise", "diagnose"):
             need(type(a.get(k, False)) == bool, f"{k} is boolean")
         need(not a.get("pairwise") or method in ("anova", "welch_anova"), "pairwise requires an omnibus method")
+        if "strata" in a:
+            need(method == "pearson" and isinstance(a["strata"],str) and text(a["strata"]) and a["strata"] not in {a["x"],a["y"]}, "strata is a separate grouping column for Pearson")
+        for k in ("unique_by","observed_only"):
+            if k in a:
+                cols=columns(a[k])
+                need(isinstance(cols,list) and cols and all(isinstance(v,str) and text(v) for v in cols) and len(set(cols))==len(cols),
+                     k + " needs one or more distinct source fields")
+                need(not (a.get("subject") or a.get("pair")), k+" requires one record per unit")
+        need(a.get("diagnose",True) or not any(k in a for k in ("strata","unique_by","observed_only")), "diagnose:false conflicts with requested sensitivity checks")
         need(not a.get("sensitivity") or method in ("welch", "paired"), "leave-one-unit analysis requires welch or paired")
         alpha = a.setdefault("alpha", 0.05)
         need(type(alpha) in (float, int) and 1e-10 <= alpha < 1, "alpha must be between 1e-10 and 1 (exclusive)")
