@@ -130,7 +130,8 @@ def check_analysis(entry):
 
 def check_stats(entry):
     """Check the live statistical field mapper and typed output contract."""
-    module = importlib.util.spec_from_file_location("unitwise_verify", entry / "verify.py")
+    filename = "contract.py" if entry.name == "evidence-stats" else "verify.py"
+    module = importlib.util.spec_from_file_location("statistics_contract", entry / filename)
     v = importlib.util.module_from_spec(module)
     module.loader.exec_module(v)
     fields = {"counts": "$groups.*.n", "difference": "$estimate", "interval": "$ci"}
@@ -214,8 +215,8 @@ def check(entry):
 
 if __name__=="__main__":
     entries=sorted(f.parent for f in Path(__file__).resolve().parent.glob("*/SKILL.md"))
-    if len(entries)!=10:
-        raise SystemExit("expected nine current entries and one historical entry")
+    if len(entries)!=11:
+        raise SystemExit("expected nine current entries and two historical entries")
     for folder in entries:
         sys.path.insert(0, str(folder))
         try:
@@ -223,7 +224,7 @@ if __name__=="__main__":
                 check_clean(folder)
             elif folder.name == "analysis-replay":
                 check_analysis(folder)
-            elif folder.name == "unitwise-stats":
+            elif folder.name in ("unitwise-stats", "evidence-stats"):
                 check_stats(folder)
             elif folder.name == "evidence-plots":
                 check_plots(folder)

@@ -5,7 +5,7 @@
 | 任务与入口 | 可核查的输出 | 说明 |
 |---|---|---|
 | [科研数据清洗](aggregate-clean/SKILL.md) | 按原单位识别缺失码，分别还原存储倍率和物理单位，核对舍入前冲突与逐格去向 | [合成示例](aggregate-clean/example/series/plan.json) · [规则](aggregate-clean/rules.md) · [方法与验证](aggregate-clean/SUBMISSION.md) |
-| [统计分析与结果解读](unitwise-stats/SKILL.md) | 从独立对象和原始读数重算差值、区间、分组相关与多重比较 | [计算示例](unitwise-stats/methods.md) · [适用范围与对照](unitwise-stats/SUBMISSION.md) |
+| [统计分析与结果解读](evidence-stats/SKILL.md) | 查库、核对读数、计算效应与区间，交付可换表重算的中文报告和图 | [使用示例](evidence-stats/methods.md) · [方法与实测](evidence-stats/SUBMISSION.md) |
 | [科研数据可视化](evidence-plots/SKILL.md) | 从图中读数追溯原始记录，核对换表后的统计与印刷尺寸 | [绘图配置与示例](evidence-plots/guide.md) |
 | [多步骤数据分析](analysis-replay/SKILL.md) | 从原件核对样本、还原一个估计，比较分层和样本选择的影响 | [七行练习](analysis-replay/guide.md) · [按任务配置](analysis-replay/recipes.md) |
 | [系列图一致性](series-style/SKILL.md) | 素材与插槽、箭头方向和复用计划 | [验证](series-style/SUBMISSION.md) |
@@ -16,7 +16,7 @@
 
 ## 本地试用
 
-使用 Python 3.10 或以上版本。在仓库根目录运行 `python -B check_examples.py`。此检查只需标准库，包含[统计历史版](inference-audit/SKILL.md)和当前统计版的字段检查。清洗示例核对来源、真零和缺测码，并逐一检出六种被改动的交付内容。科研数据可视化检查结果中的图件引用和统计值能否与登记值一致，多步骤分析检查样本键、差值方向与记录对应关系，其余目录检查嵌套清单和损坏文档。科学结论和图件可读性需要结合数据另行复核。
+使用 Python 3.10 或以上版本。在仓库根目录运行 `python -B check_examples.py`。此检查只需标准库，核对[当前统计工具](evidence-stats/SKILL.md)及历史版 [unitwise-stats](unitwise-stats/SKILL.md)、[inference-audit](inference-audit/SKILL.md) 的字段。清洗示例核对来源、真零和缺测码，并逐一检出六种被改动的交付内容。科研数据可视化检查结果中的图件引用和统计值能否与登记值一致，多步骤分析检查样本键、差值方向与记录对应关系，其余目录检查嵌套清单和损坏文档。科学结论和图件可读性需要结合数据另行复核。
 
 ### 复核一份论文汇总表
 
@@ -38,17 +38,18 @@ python -B aggregate-clean/scripts/clean.py run aggregate-clean/example/series/pl
 
 ### 从原始读数复算一个均值差
 
-下载 [unitwise-stats](unitwise-stats/) 目录，在装有 NumPy、SciPy、Matplotlib 和 Pillow 的环境中，按[最小示例](unitwise-stats/methods.md)准备 `in/trial.csv` 和 `plan.json`。以仓库根目录为工作目录，在尚未使用的输出路径运行以下命令。
+下载 [evidence-stats](evidence-stats/) 目录，准备 Python、NumPy、SciPy、Matplotlib 和 Pillow。按[最小示例](evidence-stats/methods.md)将七条试件记录保存到仓库根目录下的 `demo/sample.csv`。在仓库根目录执行以下命令。
 
 ```sh
-python -B unitwise-stats/study.py plan.json in out
-python -B out/run.py in out2
-python -B unitwise-stats/verify.py out2 in
+python -B evidence-stats/stats.py inspect demo
+python -B evidence-stats/stats.py welch --root demo --out demo-out --input sample.csv --key id --group arm --order B A --y load --unit N --missing load=NA --map counts=groups.*.n delta=estimate interval=ci p=p
+python -B evidence-stats/stats.py check demo-out demo --recompute
+python -B demo-out/run.py demo demo-replay
 ```
 
-示例中每组有三个试件，B 组比 A 组平均高 3 N，95% 置信区间约为 [−1.16, 7.16] N。先读 `out/report.md`，再从 `out/analysis.csv` 的 `source_records` 回查 `out/records.csv` 和 `out/snapshot.json`。第二条命令仅使用已交付的程序重算，适合收到新一批同结构数据时复核。
+B 组减 A 组的均值差为 2 N，95% 置信区间约为 [−0.267, 4.267] N。每组只有三枚有效试件，证据不足以确认方向。先看 `demo-out/report.md` 和图，再由 `analysis.csv` 的 rows 回查 `records.csv` 和 `snapshot.json`。把 06 的载荷改为 8，执行最后一条命令并换用新输出目录，均值差会变成 3 N。原报告保留，新报告和图随输入重算。
 
-使用自己的数据时，按字典填写缺失码和独立对象编号。读数多的试件可能被过度加权，合并的相关方向也可能和每组相反。方法说明列出了如何核对权重、组内外贡献和失伴对象。抽样结构、变量含义及适用范围仍需研究者确认。
+换成真实材料时，请先核实独立单位、技术重复、缺失定义和单位。多结局、分层相关、只读 SQL 与调整后斜率可参照[方法说明](evidence-stats/methods.md)。[上一版统计工具](unitwise-stats/SKILL.md)保留原入口和原计划格式。
 
 ### 复算一份科研记录
 
