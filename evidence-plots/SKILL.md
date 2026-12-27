@@ -1,47 +1,79 @@
 ---
 name: evidence-plots
-description: "科研数据可视化。按工单和实际数据字典将 CSV、TSV、SQLite 或 Excel 变成接近 Nature 栏宽和字号的可编辑论文图、独立图注、数表和可复跑代码。适用于分布、组间差异、相关、配对、时间序列、区间和分母的比较，也可从成图反查坐标、统计量与原始记录。"
+description: "科研数据可视化与论文图。Create and verify scientific figures from SQLite, CSV, TSV or Excel. Use for distributions, correlations, group differences, uncertainty, paired measurements, time series, editable plots, statistical captions and reproducible exports."
 ---
 
-# 从原始数据到可核对的论文图
+# 从原始观测到可复画的论文图
 
-先读工单、字典和交付要求。确定读者要从每幅图判断什么，再定观察单位、分母、单位、缺失码与方法。用户指定的图型、语言、文件名和统计口径优先。先完成必需图，一项比较用一幅能读出答案的图。不要为凑面板混合不同的问题。
+**一张标准图只需一个配置。** 先读任务、case.json、数据字典与真实表头。选下方一种图，替换字段。make.py 负责读全表、处理缺测、统计、绘图和导出，交付绘图源码、独立的 rerun.py、PDF、SVG、PNG、英文图注、CSV 与 result.json。工单只要论文图和 Python 代码也适用。
 
-## 先把首稿画出来
+## 怎样运行
 
-S 为本技能目录，INPUT 为原数据，OUT 和 FRESH 是不同的新目录。Harbor 中先看 /input/task.md 与 /input/case.json，S 通常为 /skills/weekly-skill，在 /app/work 写 job.json，用 /input 生成到空的 /app/output。先核对 NumPy、Matplotlib、Pillow 和 PyMuPDF，秩相关及 t 区间另需 SciPy，xlsx 另需 openpyxl。多图可写在同一个 figures 对象中，直接运行。
+Use the built-in renderer for supported figures. If a JSON job is accepted, supply **one JSON object** from the examples below with the actual fields. The job is an input to the renderer. It produces the complete Python deliverable.
 
-```sh
-python -B S/make.py inspect INPUT/data.csv
-python -B S/make.py job.json INPUT OUT
-python -B S/make.py check OUT INPUT
-python -B OUT/rerun.py INPUT FRESH
+**只收 Python 程序时**，用这个完整脚本，把 job 换成实际配置。程序接收输入目录和空输出目录。交付目录自带引擎，换数据时运行其中的 rerun.py。若离开 Harbor，替换技能路径。[接口说明](guide.md#从脚本调用)。
+
+```python
+import sys
+sys.path.insert(0, "/skills/weekly-skill")
+from make import render_job
+job = {"kind":"dist","key":"id","group":"arm","group_label":"Arm","y":"load","ylabel":"Load","unit":"N","width_mm":89}
+raise SystemExit(render_job(job, sys.argv[1], sys.argv[2]))
 ```
 
-下面是可直接运行的 job.json，使用[六行演示数据](guide.md#最小运行)。换成真实文件、字段、唯一键、单位、研究设计与限制。SQLite 加 table，Excel 加 sheet。无唯一键且明确按物理行计数时用 row_key:true。需要在两台电脑保持英文版面时可指定共同字体 "font":"DejaVu Sans"。中文设 lang 为 zh，并核对字形。
+## 配置怎么写
+
+以下[模拟示例](guide.md#最小运行)共用声明 input 和 source 的 case.json。没有声明时补相对文件名 `input` 和真实出处 `source`。SQLite 指定 `table`，Excel 指定 `sheet`。
+
+- `key` 用唯一记录键，复合键用数组。group、x、y、before 填原表列名。印刷标签用 group_label、xlabel、ylabel，单位单填，未知写 `"unit":"unit not reported"`。
+- `columns` 写指定统计列名和列序。组码的统计列名为 `group`。按字典设置 missing 或 missing_by，明确事件、分母与配对方向。保留同值的不同记录。
+- Copy the required width in mm. Keep design and limit specific to the study. Never infer independence, ranges, sample size or completeness from a preview. The renderer writes the caption from the full table. In Python use True and False.
+
+**Distribution · 分布**　原始值、中位数、四分位数。按需标明并列众数或加 `"box":true`。
 
 ```json
-{"figures":{"load":{"input":"data.csv","key":"id","kind":"dist","group":"arm","group_label":"Arm","y":"load","ylabel":"Failure load","unit":"N","source":"Specimen log","design":"One row per specimen.","limit":"The cohorts differ in composition.","width_mm":89,"modes":true,"columns":["group","n","median"]}}}
+{"kind":"dist","key":"id","group":"arm","group_label":"Arm","y":"load","ylabel":"Load","unit":"N","modes":true,"columns":["group","n","median"],"width_mm":89,"design":"One test per specimen.","limit":"Only the tested batches are described.","id":"load"}
 ```
 
-## 选择最少的必要参数
+**Mean · 均值**　独立性有依据才设 independent 并选 ci95 或 se。样本标准差用 sd，不画误差线用 none。
 
-| 读图任务 | kind 与设置 |
-|---|---|
-| 典型值、离群、同值、离散龄期 | dist 设 group、y。要并列众数用 modes:true，同值点只沿垂直方向错开。highlight 用原始组名数组。物种名可用 italic_labels:true |
-| 均值、离散程度或不确定性 | mean 设 group、y、error（ci95、sd、se 或 none）。有独立性依据才用 independent:true。要看全部观测加 raw:true |
-| 现成的估计和一至两档区间 | forest 设 group、y、low、high、interval。需读出是否包含参考值可加 reference 数字及 reference_column:true，优先双栏 |
-| 总体和组内相关 | relation 设 x、x_unit、xlabel、y，可加 group。默认 Pearson，秩相关用 corr 为 spearman。双栏 2–5 组可用共同量程分面，逐面印出系数和 n。只要散点与系数图用 facets:false，另需两变量的分布用 marginals:true 和 183 mm |
-| 两次测量的差值 | pair 长表设 subject、stage、stages 和 y，宽表设 before 和 y。获准平均技术重复才用 technical 为 mean。小样本逐对展示用 pair_rows 为 index，允许公开的短试样号可用 key |
-| 时程与缺口 | trend 设 x、x_unit、y，可加 group 与计划时点 schedule，日期加 date:true。保留未测时点，不跨缺口连线 |
-| 事件数、分母、组内占比 | rate 设 group、y 和真实的 success、failure 编码。连续值改用 cutoff（如 {"op":">=","value":5}）及 unit。要并排判断两个排名加 compare_counts:true 和 183 mm |
-| 共同分箱与最高频箱 | hist 设 y、bins，可加 group。给定等宽边界时，peak_bins:true 标出最高频数及全部并列箱。scale 可选 percent 或 count |
-| 单条观测对相关的影响、多指标关系 | 小样本逐条留出用 sensitivity，相关矩阵用 matrix。见[图形选项](guide.md#图形选项) |
+```json
+{"kind":"mean","key":"id","group":"arm","group_label":"Arm","y":"load","ylabel":"Load","unit":"N","error":"ci95","independent":true,"raw":true,"columns":["group","n","mean","low","high"],"width_mm":183}
+```
 
-**没有现成组别列时**，一至三列的阈值组合可用 group 的 tests 和 levels 在原表上分组，无需预写派生列。若换表时来源或模拟标记跟着 case.json 变化，用 case_note 指定原文的字段名。见[分组与并列读数](guide.md#分组与并列读数)。
+**Correlation · 相关**　原位散点。秩相关改用 `"corr":"spearman"`。密集时加 `"density":true` 看频数。只算总体时省略 group。
 
-## 把图交给别人前
+```json
+{"kind":"relation","key":"id","x":"gap","xlabel":"Gap","x_unit":"mm","y":"load","ylabel":"Load","unit":"N","corr":"pearson","columns":["n","r"],"width_mm":183}
+```
 
-1. 每个图名对应一个目录。默认有 figure.pdf、figure.svg、figure.png、caption.md、values.csv。用 columns 控制表头与列序，顶层 aliases 改交付路径。result 可绑定 @load.pdf、@load.table、@load.caption、@load.rows、@load.leaders.median 等，保留并列。对照实际 case_id 和 [交付契约](guide.md#交付契约)，避免手填会随输入变化的结论。
-2. 读 audit.md、evidence.json 与 result.json，逐图打开成图、灰度图、图注和数表。在成品尺寸检查字号、留白、图例和重合。至少选一个典型组和一个异常组从原表复算，核对分母、缺测、单位及结论。在 inspect.html 点图元或读数查看原行、计算、并列及排除项。labels.csv 记录印刷文字，marks.csv 的 source_rows 对应 records.csv 的 row 和 key。点选页和原表快照包含原列，勿公开敏感信息。
-3. 保留 job.json、引擎和 rerun.py，用移动后的交付目录与原始输入重画。check 带 INPUT 会重读源表。仍须人工核对设计假设、单位、图注素材及固定结果字段。报错看 errors，待核看 review，必需图缺损如实标 partial。先修配置，换空目录重跑。当前输出满足工单即可使用。仅在需要复杂转换、拟合、特殊图型或原图修订时看[定制与复核](custom.md)。
+**Paired · 配对**　每行同一对象的先测 before 和后测 y。程序画逐对连线和差值点，mean、sd 均针对 y − before。长表改用 subject、stage、stages。
+
+```json
+{"kind":"pair","key":"id","before":"prior","y":"load","ylabel":"Load","unit":"N","error":"none","columns":["n","mean","sd"],"width_mm":183}
+```
+
+**Counts and rates · 件数与比例**　event_code 是分子所数的事件。比如合格记 yes，不合格记 no，计算不合格率就数 no。other_code 是另一个有效码，未知列在 missing。核实 hits 为事件数，n 为组内有效总数，pct 为百分数。
+
+```json
+{"kind":"rate","key":"id","group":"arm","group_label":"Arm","y":"flag","ylabel":"Failed inspection","event_code":"no","other_code":"yes","compare_counts":true,"columns":["group","hits","n","pct"],"width_mm":183}
+```
+
+组间差、阈值与敏感性见[比较方法](comparisons.md)。直方图、矩阵、森林图、趋势见[图形选项](guide.md#图形选项)。超出范围按[定制流程](custom.md)处理。
+
+## 有终端时实际出图并检查
+
+在 /app/work 写 job.json。按现场路径替换目录。默认英文和 600 dpi，中文加 `"lang":"zh"`。依赖及安装见[指南](guide.md)。
+
+```sh
+S=/skills/weekly-skill I=/input O=/app/output
+python -B "$S/make.py" scan "$I"
+python -B "$S/make.py" plan job.json "$I"
+python -B "$S/make.py" job.json "$I" "$O"
+python -B "$S/make.py" check "$O" "$I"
+```
+
+1. 用 scan 的 read_as 核实表和键。plan 核对完整观测、范围、事件方向与有效分母。多图用 [defaults 和 figures](guide.md#多图和来源)。保留 case_id，按 output_contract 逐项查 result.json。特殊字段用顶层 result 映射，例如 `@load.pdf`、`@load.text`、`@load.rows.0.n`，load 换成实际图名，默认 figure。见[交付契约](guide.md#交付契约)。
+2. 打开 report.md，按实际尺寸看 PDF、灰度、轴、单位、图例、误差与注释。通过 inspect.html 查原行和分母，独立复算典型与异常读数。逐句核实图注和来源，核对页与快照只限授权分享。
+3. 按 audit.md 和 evidence.json 区分材料缺失、无法判断和运行失败，未交齐标 partial。修订在新目录复跑，保留变更，确保最终交付放在规定目录。移交完整输出，用 `python -B "$O/rerun.py" "$I" NEW_DIR` 复画。
+

@@ -271,7 +271,7 @@ def values(d,folder):
     sequence(expected)
     return targets
 
-def report(out,info,base,config):
+def report(out,info,base,config,verify=False):
     """Write a short, relocatable, human-readable audit. Raw columns stay in per-figure files."""
     zh=all(isinstance(s,dict) and s.get("lang")=="zh" for s in config["figures"].values())
     def tr(a,b):return b if zh else a
@@ -286,15 +286,22 @@ def report(out,info,base,config):
         checks=f["checks"]
         paper=checks["pdf"]
         links=[("PDF","figure.pdf"),("PNG","figure.png"),(tr("Grayscale","灰度"),"gray.png"),
+               (tr("Protan","红色弱模拟"),"protan.png"),(tr("Deutan","绿色弱模拟"),"deutan.png"),(tr("Axes","坐标文字"),"axes.csv"),
                (tr("Readout","读数"),"values.csv"),(tr("Type positions","文字位置"),"labels.csv"),(tr("Caption","图注"),"caption.md"),
                (tr("Inspect","选点回查"),"inspect.html"),(tr("Calculation inputs","数值依据"),"calculations.json"),(tr("Detailed checks","检查明细"),"check.json")]
+        if "occupancy" in f["layout"]:links.append((tr("Count grid","分箱计数"),"occupancy.csv"))
+        if f.get("kind")=="matrix":links.append((tr("Cell ledger","矩阵格明细"),"cells.csv"))
         lines+=["## "+k,""," · ".join(f"[{t}]({k}/{p})" for t,p in links),"",str(f["source"]),"",
                 tr("Input rows","输入记录")+f" {f['records']}  ·  "+", ".join(f"{status} {v}" for status,v in f["states"].items()),"",
                 tr("Recomputed statistics and counts","另算的统计量与计数")+f" {f['independent_reductions']}  ·  "+
                 tr("Verified source-to-mark links","已核对来源的顶点与单元格")+f" {checks['reconciled']}  ·  "+
                 tr("Selectable objects","可选择对象")+f" {checks['selectable']}  ·  "+tr("Calculation records","计算记录")+f" {checks.get('calculation_rows',0)}",""]
         if f.get("design"):lines+=[tr("Design","研究设计")+"　"+str(f["design"]),""]
+        if f["rules"].get("unit_source"):
+            lines+=[tr("Measurement unit source","单位依据")+"  "+f["rules"]["unit_source"],""]
         if f.get("reason"):lines+=[tr("Choice of display","图形选择")+"　"+str(f["reason"]),""]
+        for signal in f.get("decisions",{}).get("notes",[]):lines+=["- "+signal]
+        if f.get("decisions",{}).get("notes"):lines.append("")
         if f.get("limit"):lines+=[tr("Scope","适用范围")+"　"+str(f["limit"]),""]
         if paper["checked"]:
             rb=paper["readback"]
@@ -304,10 +311,18 @@ def report(out,info,base,config):
                     tr("PDF matrix cells verified","PDF 矩阵核对格数")+f" {rb['matrix_cells']}  ·  "+
                     tr("PDF group symbols","PDF 分组图例符号")+f" {rb['group_symbols']}  ·  "+
                     tr("Measurement key vertices","观测及统计图例顶点")+f" {rb.get('measurement_key_vertices',0)}  ·  "+
+                    tr("Axis titles and ticks","读回轴标题与刻度")+f" {rb.get('axis_text',{}).get('labels',0)}  ·  "+
                     tr("Single-line labels matched","已匹配的单行文字")+f" {rb.get('labels',0)}",""]
             if rb.get("minimum_readout_gap_pt") is not None:
                 lines+=[tr("Smallest gap between registered readouts on the same line",
                            "同一行已登记读数的最小净间距")+f" {rb['minimum_readout_gap_pt']:.2f} pt",""]
+            if "count_labels" in rb:
+                box=rb["count_labels"]
+                lines+=[tr("Count labels checked","已核对格内计数")+f" {box['verified']}  ·  "+
+                        tr("Minimum contrast","最小对比度")+f" {box['minimum_contrast']:.2f}  ·  "+
+                        tr("Minimum label clearance","文字距格边最小值")+f" {box['minimum_clearance_pt']:.2f} pt",""]
+            if "scale_steps" in rb:
+                lines+=[tr("Colour key steps checked","已核对色阶数")+f" {rb['scale_steps']}",""]
             ink=checks["png"]["ink"]
             lines+=[tr("Nearby ink at 144 dpi within two pixels","144 dpi 下两像素内有对应墨迹的比例")+f"  ·  PDF → PNG {ink['pdf_in_png']:.2%}  ·  PNG → PDF {ink['png_in_pdf']:.2%}",""]
             for a in rb["axes"]:
@@ -323,7 +338,9 @@ def report(out,info,base,config):
     for k,msg in info["errors"].items():lines+=["- "+str(k)+"  "+str(msg)]
     lines+=["",tr("Numeric checks share the selected fields and missing-value rules. Confirm those choices, units and independence against the data dictionary. Inspect the page at print size. Geometry checks cover registered marks, not every label or scientific interpretation.",
                    "复算共用字段与缺失规则。请按字典确认选列、单位和独立性，并按印刷尺寸看图。几何检查覆盖登记图元，未逐字验证所有标注或科学解释。")]
-    (out/"audit.md").write_text("\n".join(lines).strip()+"\n",encoding="utf8",newline="\n")
+    text="\n".join(lines).strip()+"\n"
+    if verify:need((out/"audit.md").read_text("utf8")==text,"Audit text differs from the checked figures")
+    else:(out/"audit.md").write_text(text,encoding="utf8",newline="\n")
 
 def row_check(d,folder,marks,targets):
     """Check that the *printed* rows and the graphical comparisons agree vertically."""
@@ -376,9 +393,10 @@ def row_check(d,folder,marks,targets):
         need(top>previous,"Two plotted groups share a row")
         if stacked:
             obs=[m for m in marks_g if m["role"]=="observations"]
-            stats=[float(m["page_y"]) for m in marks_g if m["role"]!="observations"]
+            stats=[float(m["page_y"]) for m in marks_g if m["role"]!="observations" and not m["role"].startswith("box ")]
             need(obs and stats and max(stats)-min(stats)<.03,"Summary does not share a baseline")
-            need(abs(max(float(m["page_y"])for m in obs)+5-bottom)<.04,"Disconnected summary")
+            gap=8 if d.s.get("box") and len(obs)>1 else 5
+            need(abs(max(float(m["page_y"])for m in obs)+gap-stats[0])<.04,"Disconnected summary")
             if d.extra["strip_layout"]:
                 need(previous<center-2 and center+3.2<top,"Raw points outside their printed band")
             else:need(abs((bottom+top)/2-center-(4.7 if d.extra.get("compact") else 0))<.05,"Raw group aligned to a different row")

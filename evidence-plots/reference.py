@@ -58,6 +58,12 @@ def recalc(s,z,row,terms):
         active=not (a>t or b<t)
         need(z[pref+"contains_reference"]==active,"Reference membership disagrees with input bounds")
         terms[pref+"contains_reference"]=active
+    if s.get("lang")!="zh":
+        relation=lambda value:" includes " if value else " excludes "
+        ref=short(s["reference"])
+        msg=" Check unrounded bounds, including both endpoints. "+s["interval"]+relation(terms["contains_reference"])+ref+"."
+        if "outer_low" in s:msg+=" "+s["outer_interval"]+relation(terms["outer_contains_reference"])+ref+"."
+        return msg
     result="包含" if terms["contains_reference"] else "不含"
     note=f"按未舍入端点判断是否包含 {short(s['reference'])}，端点相等也算包含。"+s["interval"]+" "+result
     if "outer_low" in s:note+="，"+s["outer_interval"]+" "+("包含" if terms["outer_contains_reference"] else "不含")

@@ -232,6 +232,7 @@ def pdf_fills(paths,marks):
 
 def register(d,out,marks,items,elements,links,calculations):
     """Whole bars and group or peak headers select the same raw rows as their outlines."""
+    zh=d.s.get("lang")=="zh"
     need(len(items)==len(d.stats),"Histogram bins and marks differ")
     n=len(d.edges)-1
     for j,z in enumerate(d.stats):
@@ -239,9 +240,9 @@ def register(d,out,marks,items,elements,links,calculations):
         fill.set("data-i",str(j))
         fill.set("data-role","bin")
         name=prefix(d,z["group"])
-        label=name+" · "+bracket(z,d.edges[-1])+" · "+str(z["count"])+" 条"
+        label=name+" · "+bracket(z,d.edges[-1])+" · "+str(z["count"])+(" 条" if zh else " observations")
         if z["pct"] is not None:label+=" / "+str(z["n"])+" ("+format(z["pct"],".2f")+"%)"
-        else:label+=" · 无有效分母"
+        else:label+=" · 无有效分母" if zh else " · no denominator"
         fill.set("aria-label",label)
         items[j][0]=label
     entries={}
@@ -260,6 +261,7 @@ def register(d,out,marks,items,elements,links,calculations):
             y=min(z[1]for z in boxes)
             box=[x,y,max(t[0]+t[2] for t in boxes)-x,max(t[1]+t[3]for t in boxes)-y]
             label=prefix(d,g)+" · "+("最高频箱 "+"、".join(intervals) if subset and high else "全部有效观测" if high else "无有效观测")
+            if not zh:label=prefix(d,g)+" · "+("Peak bins "+", ".join(intervals) if subset and high else "All eligible observations" if high else "No eligible observations")
             idx=len(items)
             entries[i,subset]=idx
             items.append([label,members,box,False])

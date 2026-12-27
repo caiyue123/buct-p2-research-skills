@@ -4,21 +4,30 @@ import json
 
 ART=dict(pdf="figure.pdf",png="figure.png",svg="figure.svg",caption="caption.md",table="values.csv",
     marks="marks.csv",labels="labels.csv",check="check.json",records="records.csv",source="source.csv",stats="stats.json",
-    gray="gray.png",inspect="inspect.html",calculations="calculations.json",pairs="pairs.csv",omissions="leave_one_out.csv",tiff="figure.tiff")
+    gray="gray.png",axes="axes.csv",deutan="deutan.png",protan="protan.png",inspect="inspect.html",calculations="calculations.json",pairs="pairs.csv",omissions="leave_one_out.csv",positions="positions.csv",tiff="figure.tiff")
+
+ART["occupancy"]="occupancy.csv"
+ART["cells"]="cells.csv"
 
 def blank(case):
     return dict(case_id=case.get("case_id"),status="complete",figures={},sources=[],limitations=[],
-                code="rerun.py",evidence="evidence.json",changes="job.json",uncertainty=[],audit="audit.md",findings={})
+                code="rerun.py",evidence="evidence.json",changes="job.json",uncertainty=[],audit="audit.md",report="report.md",findings={})
 
 def add(base,name,out,s,summary,rows,cap,extrema):
+    if summary["rules"].get("constant_group"):
+        s={k:v for k,v in s.items() if k not in ("group","group_label","group_unit")}
     paths={a:f"{name}/{b}" for a,b in ART.items() if (out/name/b).is_file()}
-    need(set(ART)-paths.keys()<={"tiff","pairs","omissions"},"Missing figure artifact")
+    need(set(ART)-paths.keys()<={"tiff","pairs","omissions","positions","occupancy","cells"},"Missing figure artifact")
+    need(("cells" in paths)==(summary["kind"]=="matrix"),"Missing or stray matrix ledger")
+    need(("occupancy" in paths)==("occupancy" in summary["layout"]),"Missing or stale density counts")
     base["figures"][name]=paths
     base["sources"].append({x:summary[x] for x in ("source","input","sha256","records","states")})
     base["findings"][name]=dict(text=cap.strip(),stats=paths["stats"],calculations=paths["calculations"])
     if summary["limit"]:base["limitations"].append(summary["limit"])
     base["uncertainty"].append(s.get("interval",s.get("error","ci95" if s.get("kind")=="mean" else "descriptive only")))
-    return dict(**paths,**extrema(rows,s),rows=rows,text=cap,reason=summary["reason"],states=summary["states"],n_input=summary["records"])
+    from delivery import decorate
+    extra=decorate(base,name,s,summary,rows,cap)
+    return dict(**paths,**extra,**extrema(rows,s),rows=rows,text=cap,reason=summary["reason"],states=summary["states"],n_input=summary["records"])
 
 def pending(t,prefix="result"):
     """List the literal fields, without guessing which represent scientific claims."""
@@ -30,8 +39,9 @@ def pending(t,prefix="result"):
     elif not isinstance(t,str) or not t.startswith("@") or t.startswith("@@"):paths.append(prefix)
     return paths
 
-def resolve(config,base,ref,pointer):
-    if "result" not in config:return dict(base)
+def resolve(config,base,ref,pointer,case):
+    from delivery import auto
+    if "result" not in config:return auto(case,base,ref)
     result=pointer(config["result"],{**ref,"_":base})
     need(isinstance(result,dict),"result needs a mapping")
     result["case_id"]=base["case_id"]
@@ -63,6 +73,12 @@ def recheck(out,src,config,evidence,result):
     if not full:return {"status":"partial","bound":False}
     need(set(config["figures"])==set(evidence["figures"]),"Different figures from the job")
     base=blank(case)
+    from readback import report
+    report(out,evidence,base,config,verify=True)
+    if "mirrors" in config:
+        from mirrors import attach
+        required,changed=attach(config,src,base,out,verify=True)
+        need(not required,"Source comparison no longer agrees")
     ref={}
     for name,s in config["figures"].items():
         folder=safe(out,name)
@@ -74,7 +90,9 @@ def recheck(out,src,config,evidence,result):
     base["limitations"].extend(evidence["review"])
     for alias,request in config.get("aliases",{}).items():
         need(digest(safe(out,alias))==digest(safe(out,pointer(request,ref))),"Alias differs from the verified figure "+alias)
-    expected=resolve(config,base,ref,pointer)
+    from delivery import markdown
+    need((out/"report.md").read_text("utf8")==markdown(base),"Reading copy disagrees with current figure records")
+    expected=resolve(config,base,ref,pointer,case)
     equal_fields(expected,result)
     notes=contract(out,case,result)
     literals=pending(config.get("result",{}))

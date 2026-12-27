@@ -12,9 +12,15 @@ def independently(d):
     """Separate reductions on the eligible records. Does not validate eligibility itself."""
     import numpy as np
     k=d.kind
+    if k=="profile":
+        import profiles
+        return profiles.verify_data(d,close)
     if k=="sensitivity":
         import sensitivity
         return sensitivity.independent(d,close)
+    if k=="contrast":
+        from study_checks import verify_deltas
+        return verify_deltas(d,close)
     tests=0
     for z in d.stats:
         if k in ("dist","mean","rate","relation"):
@@ -113,6 +119,8 @@ def svg(out,marks,extra):
     nodes={x.get("id"):x for x in root.iter() if x.get("id")}
     need(len(root.findall(".//{*}text")),"SVG text not editable")
     need(not any("transform" in el.attrib for el in root.iter() if any(n.get("id","").startswith("evidence-") for n in el)),"Unexpected transform")
+    import axes_text
+    na=axes_text.svg(out,nodes,extra) if "axis_text" in extra else 0
     layers=defaultdict(list)
     for m in marks:layers[m["layer"]].append(m)
     need({k for k in nodes if k.startswith("evidence-")}==set(layers),"Unexpected SVG data layer(s)")
@@ -153,6 +161,12 @@ def svg(out,marks,extra):
         ink.svg_use(nodes,tag,m,shapes)
         need(math.dist((float(tag.get("x")),float(tag.get("y"))),(m["page_x"],m["page_y"]))<.025,
              "Legend symbol shifted")
+    if "ribbons" in extra:
+        import profiles
+        profiles.band_ink(nodes,extra,True)
+    if "swatches" in extra:
+        import palette
+        palette.verify_key(nodes,extra,True)
     for r in extra.get("cells",[]):
         el=nodes[r["gid"]].find("{*}path")
         need("fill: "+r["fill"].lower() in el.get("style","").lower(),"Matrix fill changed")
@@ -162,20 +176,27 @@ def svg(out,marks,extra):
             zip(observed,[(x0,y0),(x1,y0),(x1,y1),(x0,y1)])),"Cell geometry changed")
         labels=[t.text for t in root.findall(".//{*}text") if x0<float(t.get("x",0))<x1 and y0<float(t.get("y",0))<y1]
         need(sorted(labels)==sorted([r["text"],"n="+str(r["n"])]),"Cell value or n changed")
-    return dict(layers=len(layers),vertices=len(marks),matched_ink=len(marks),symbol_definitions=len(shapes),max_offset_pt=worst,cells=len(extra.get("cells",[])))
+    return dict(layers=len(layers),axis_labels=na,vertices=len(marks),matched_ink=len(marks),symbol_definitions=len(shapes),max_offset_pt=worst,cells=len(extra.get("cells",[])))
 
 def _pdf_matches(drawings,marks):
     # Match distinct centers of filled markers and vertices of path strokes to physical positions.
     targets=defaultdict(list)
+    # Count squares may exceed the old 14 pt candidate filter. Keep the full paint, shape,
+    # multiplicity and coordinate checks for every candidate.
+    bound=max([14.]+[float(m["size_pt"])*1.5+.1 for m in marks if m["geometry"]=="points"])
     for item in drawings:
         b=item["rect"]
-        if item.get("fill") is not None and max(b.width,b.height)<14:
+        if item.get("fill") is not None and max(b.width,b.height)<bound:
             x,y=(b.x0+b.x1)*.5,(b.y0+b.y1)*.5
             targets[("points",int(x),int(y))].append((x,y,item))
         if item.get("color") is not None:
             for cmd in item["items"]:
-                if cmd[0]!="l":continue
-                for x,y in cmd[1:3]:
+                if cmd[0]=="l":points=cmd[1:3]
+                elif cmd[0] in ("qu","re"):
+                    shape=cmd[1]
+                    points=(shape.ul,shape.ur,shape.lr,shape.ll) if cmd[0]=="qu" else (shape.tl,shape.tr,shape.br,shape.bl)
+                else:continue
+                for x,y in points:
                     targets[("line",int(x),int(y))].append((x,y,item))
     found=[]
     for m in marks:
@@ -245,15 +266,27 @@ def pdf(p,marks=None,extra=None):
         if extra:
             import readback
             decoded=readback.calibrate(paths,boxes,extra.get("read_axes",[]),marks,coords)
+            if "axis_text" in extra:
+                import axes_text
+                decoded["axis_text"]=axes_text.pdf(trace,extra)
             if extra.get("reference_line"):
                 import reference
                 reference.pdf(paths,extra,decoded)
             if extra.get("bin_headers"):
                 import histpeaks
                 decoded["bin_fills"]=histpeaks.pdf_fills(paths,marks)
+            if extra.get("occupancy"):
+                import occupancy
+                decoded["count_labels"]=occupancy.read_pdf(trace,paths,marks,extra["occupancy"])
             decoded["group_symbols"]=len(_pdf_matches(paths,extra["keys"])) if extra.get("keys") else 0
             decoded["measurement_key_vertices"]=len(_pdf_matches(paths,extra.get("guides",[])))
             decoded["matrix_cells"]=readback.grid(paths,boxes,extra.get("cells",[]))
+            if "ribbons" in extra:
+                import profiles
+                decoded["band_vertices"]=profiles.band_ink(paths,extra,False)
+            if "swatches" in extra:
+                import palette
+                decoded["scale_steps"]=palette.verify_key(paths,extra,False)
             if extra.get("registered_labels"):
                 decoded["labels"]=readback.page_text(p.parent,boxes,decoded)
         return dict(checked=True,width_mm=page.rect.width*25.4/72,height_mm=page.rect.height*25.4/72,
@@ -263,9 +296,18 @@ def pdf(p,marks=None,extra=None):
 def ledger(d,out):
     """Reconstruct numeric coordinates from record references, not artist values."""
     with (out/"marks.csv").open(encoding="utf8") as f:marks=list(csv.DictReader(f))
+    if d.extra.get("occupancy"):
+        import occupancy
+        return occupancy.verify(d,out,marks,close)
+    if d.kind=="profile":
+        import profiles
+        return profiles.check_path(d,out,marks,close)
     if d.kind=="sensitivity":
         import sensitivity
         return sensitivity.confirm(d,marks,close,out)
+    if d.extra.get("study"):
+        from study_checks import ledger
+        return ledger(d,marks,out,close)
     samples=[]
     actual_edges=Counter()
     checked=0
@@ -370,7 +412,8 @@ def ledger(d,out):
                 close(x,r["y"],"raw distribution x")
                 col,peaks=palettes[r["group"]]
                 if d.s.get("modes"):col="#145b82" if r["y"] in peaks else "#96b3c1"
-                need(m["color"]==col and m["symbol"]=="o","Observation disagrees with colour key")
+                emphasized=(r["y"] in peaks if d.s.get("modes") else r["group"] in d.s.get("highlight",[]))
+                need(m["color"]==col and m["symbol"]==("s" if emphasized else "o"),"Observation disagrees with colour and symbol key")
             else:
                 close(x,r["x"],"raw x")
                 close(y,r["y"],"raw y")
@@ -385,6 +428,8 @@ def ledger(d,out):
             r=rr[int(m["element"])]
             close(x,r["x"],"time x")
             close(y,r["y"],"time y")
+        elif role.startswith("box ") and d.s.get("box"):
+            pass  # Checked as a complete set below, including membership and baseline.
         elif role in ("median","IQR","mean","estimate","interval","outer interval","low","high","percent","event count"):
             g=rr[0]["group"]
             z=next(z for z in d.stats if z["group"]==g)
@@ -448,6 +493,9 @@ def ledger(d,out):
             close(y,height if index in (1,2) else 0,"histogram height")
         else:raise ValueError("Unknown role "+role)
         checked+=1
+    if d.s.get("box"):
+        from boxes import verify as verify_box
+        verify_box(d,marks,close)
     if k=="hist" and d.s.get("peak_bins"):
         from histpeaks import check_labels
         check_labels(d,out,marks)
@@ -481,12 +529,16 @@ def ledger(d,out):
         from readback import labels,normalized
         words=labels(out)
         cols=d.s["features"]
-        need([normalized(t["text"]) for t in words[1:]]==[normalized(d.name(f)) for f in cols for _ in range(2)],"Matrix row or column label")
+        import palette
+        need([z["text"] for z in words[-5:]]==["−1","−0.5","0","+0.5","+1"],"Signed colour range labels")
+        need([normalized(t["text"]) for t in words[1:-5]]==[normalized(d.name(f)) for f in cols for _ in range(2)],"Matrix row or column label")
         need(len(d.extra["cells"])==len(d.stats),"Wrong number of cells")
+        verify_table(out/"cells.csv",palette.cell_table(d))
         for seq,(cell,z) in enumerate(zip(d.extra["cells"],d.stats)):
             i,j=divmod(seq,len(cols))
             need(cell["row"]==i and cell["col"]==j and cell["feature"]==cols[i] and cell["other"]==cols[j],"Matrix cell order")
             need(cell["text"]==fmt(z["r"],d.s["digits"]),"Wrong printed correlation")
+            need(cell["fill"]==palette.scale(z["r"]) and cell["text_colour"]==palette.contrast(cell["fill"])[0] and cell["contrast"]>=4.5,"Incorrect signed fill or contrast")
             close(cell["r"],z["r"],"matrix value")
             close(cell["n"],z["n"],"matrix n")
             checked+=1
@@ -525,7 +577,8 @@ def check(out,extra):
         need(min(im.convert("L").getextrema())<185,"Blank PNG")
         png=dict(dpi=dpi,px=list(im.size))
         if paper["checked"]:png["ink"]=raster_agreement(out/"figure.pdf",im)
-    return dict(svg=shape,pdf=paper,png=png)
+    import palette
+    return dict(svg=shape,pdf=paper,png=png,proofs=palette.verify(out))
 
 def verify_table(path,source,cols=None):
     cols=cols or list(dict.fromkeys(k for r in source for k in r))
@@ -550,6 +603,7 @@ def checked_numbers(folder,file,expected,kind,changes):
     label="Statistics JSON" if stats else "Calculation evidence"
     eligible=set()
     if kind in ("relation","matrix","sensitivity") and stats:eligible={"r"}
+    if kind=="contrast":eligible={"low","high","df","se"} if stats else {"low","high","df","se","critical"}
     if kind in ("pair","mean"):eligible={"low","high"} if stats else {"half_width","multiplier","low","high"}
     def visit(a,b,path):
         def agree(ok):
@@ -581,23 +635,42 @@ def replay_values(folder,src,s,layout):
     cols,selected=selected_columns(SimpleNamespace(s=d.s,stats=saved))
     verify_table(folder/"records.csv",d.rows)
     if d.kind=="pair":verify_table(folder/"pairs.csv",d.pairs)
-    if d.kind=="sensitivity":verify_table(folder/"leave_one_out.csv",d.deletions)
+    if hasattr(d,"deletions"):
+        verify_table(folder/"leave_one_out.csv",d.deletions)
+    if hasattr(d,"locations"):verify_table(folder/"positions.csv",d.locations)
     rows=verify_table(folder/"values.csv",selected if selected is not None else saved,cols)
     from arithmetic import reconstruct
-    operands=checked_numbers(folder,"calculations.json",reconstruct(d),d.kind,changes)
+    calculations=reconstruct(d)
+    if layout.get("occupancy"):
+        import occupancy
+        occupancy.reductions(d,layout["occupancy"],calculations)
+    operands=checked_numbers(folder,"calculations.json",calculations,d.kind,changes)
     d.extra=layout
+    if "quantities" in layout:
+        import axes_text
+        axes_text.quantities(d)
     from legends import legend
     cap=legend(d)
     need((folder/"caption.md").read_text("utf8")==cap,"Generated caption disagrees with input and job")
     from inspect_page import build
     build(d,folder,cap,operands,verify=True)
     result=dict(records=n,summary_rows=rows,reductions=independently(d),reconciled=ledger(d,folder),calculations=len(operands))
+    if d.constant_group:result["constant_group"]=d.constant_group
     if changes:result["roundoff"]=dict(differences=changes,max_delta=max(v["delta"] for v in changes))
     return result
 
 def verify(out,src=None):
     evidence=read(out/"evidence.json")
-    job=read(out/"job.json")
+    from make import BUNDLE,FILES,REPLAY
+    driver=safe(out,"rerun.py")
+    need(driver.is_file() and driver.read_text("utf8")==REPLAY,"Rebuild driver differs from this version. Verify with the generating engine.")
+    for file in FILES:
+        code=safe(out,"engine/"+file)
+        need(code.is_file() and digest(code)==digest(BUNDLE/file),
+             "Different engine file "+file+". Check the delivered code against the version used for this figure.")
+    same=safe(out,"engine").resolve()==BUNDLE.resolve()
+    from brief import normalize
+    job=normalize(read(out/"job.json"))
     configs=job["figures"]
     rebuilt={}
     review=list(evidence["review"])
@@ -617,11 +690,17 @@ def verify(out,src=None):
             need(digest(safe(src,rec["input"]))==rec["sha256"],"Input changed: rerun")
             need(configs[name]["input"]==rec["input"],"Job input changed")
             s=configs[name]
+            from brief import check_units,page_width
+            manifest=read(safe(src,evidence["case"])) if evidence.get("case_sha256") else {}
+            check_units(s,manifest)
+            s,_=page_width(s,manifest,len(configs)==1)
+            if "width_mm" in s:need(abs(rec["layout"]["width_mm"]-s["width_mm"])<.05,"Width differs from requested mm")
             if "case_note" in s:
                 from strata import case_info
                 s=case_info(s,read(safe(src,evidence["case"])))
                 need(s["source"]==rec["source"],"Source note differs from current case")
             rebuilt[name]=replay_values(folder,src,s,rec["layout"])
+            need(rebuilt[name].get("constant_group")==rec["rules"].get("constant_group"),"Group scope changed")
             need(rebuilt[name]["records"]==rec["records"],"Source count changed")
             with (folder/"records.csv").open(encoding="utf8",newline="")as f:
                 need(dict(Counter(r["status"]for r in csv.DictReader(f)))==rec["states"],"Source state counts changed")
@@ -632,4 +711,5 @@ def verify(out,src=None):
         need(not safe(src,evidence["case"]).exists(),"Case added: rerun")
     from bindings import recheck
     fields=recheck(out,src,job,evidence,result) if src else {"bound":False}
-    return dict(result_check=fields,verified_files=len(evidence["hashes"]),figures=len(evidence["figures"]),status=result["status"],errors=evidence["errors"],review=review,recomputed=rebuilt)
+    return dict(result_check=fields,verified_files=len(evidence["hashes"]),engine_files=len(FILES),
+                engine_check="self" if same else "separate copy",figures=len(evidence["figures"]),status=result["status"],errors=evidence["errors"],review=review,recomputed=rebuilt)

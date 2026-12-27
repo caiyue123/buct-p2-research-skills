@@ -91,11 +91,6 @@ def _split_mean(d):
         p.text(right,y,title if index is None else b[index],6.5,index is None,"right")
     return width,draw
 
-def _tint(p,bottom,height):
-    from matplotlib.patches import Rectangle
-    p.fig.add_artist(Rectangle((4/p.w,bottom/p.h),1-8/p.w,height/p.h,transform=p.fig.transFigure,
-                        linewidth=0,facecolor="#F8EFE4",zorder=-2))
-
 def _legend(d,means,show):
     zh=d.s.get("lang")=="zh"
     def tr(en,cn):return cn if zh else en
@@ -105,20 +100,22 @@ def _legend(d,means,show):
     entries=[]
     if show:
         if any(z["modes"] for z in groups):
-            entries.append(("o",["#145B82"],tr("Mode","众数")))
+            entries.append(("s",["#145B82"],tr("Mode","众数")))
             if any(z["n"]>z["frequency"]*len(z["modes"]) for z in groups):
                 entries.append(("o",["#96B3C1"],tr("Other values","其他值")))
         else:entries.append(("o",["#96B3C1"],tr("Observation","观测值")))
     elif selected:
         if any(groups[i]["group"] in selected for i in live):
-            entries.append(("o",[OCHRE],tr("Highlighted","重点组")))
+            entries.append(("s",[OCHRE],tr("Highlighted","重点组")))
         if any(groups[i]["group"] not in selected for i in live):
             entries.append(("o",[BLUE],tr("Other groups","其他组")))
     else:
         colors=[COLORS[i] for i in live] if len(groups)<=5 else [BLUE]
         entries.append(("o",colors,tr("Observation","观测值")))
     entries.append(("D",[INK],tr("Mean","均值") if means else tr("Median","中位数")))
-    if not means and any(z["n"]>=5 for z in groups):
+    if d.s.get("box") and any(z["n"]>=2 for z in groups):
+        entries.append(("line",["#516574"],tr("Box (1.5 IQR rule)","箱线图 (1.5 IQR)")))
+    elif not means and any(z["n"]>=5 for z in groups):
         entries.append(("line",[INK],tr("IQR (n ≥ 5)","四分位区间 (n ≥ 5)")))
     if means and d.method!="none" and any(z["n"]>=2 for z in groups):
         entries.append(("line",[INK],{"ci95":tr("95% Student t CI","95% t 区间"),"se":tr("±1 SE","±1 标准误"),"sd":tr("±1 SD","±1 标准差")}[d.method]))
@@ -208,9 +205,11 @@ def distribution(d):
     pw=right-left
     need(pw>=79,"Labels or mode list too wide. Use short labels or widen")
     extra=[len(t)*8.7+4 for t in modes] if strips and show else [13. if strips else 0.]*len(n)
+    box=d.s.get("box",False)
+    reserve_box=6 if box else 0
     def layout(diam):
         dots=pack(transformed,lo,hi,pw,diam)
-        ht=[max(24 if compact else 16,min(52,136/len(n)),max(v,default=0)+diam+14)+e for v,e in zip(dots,extra)]
+        ht=[max(24 if compact else 16,min(52,136/len(n)),max(v,default=0)+diam+14+reserve_box)+e for v,e in zip(dots,extra)]
         return dots,ht
     entries=_legend(d,means,show)
     keysize=6.5
@@ -244,7 +243,7 @@ def distribution(d):
                 vals.append((cnt[band]%10)*1.38)
                 cnt[band]+=1
             positions.append(vals)
-            heights.append(max(24 if compact else 16,max(vals,default=0)+16)+e)
+            heights.append(max(24 if compact else 16,max(vals,default=0)+16+reserve_box)+e)
     d.extra.update(overlap=dense,dot_diameter_pt=dia,mode_column=show,strip_layout=strips)
     h=sum(heights)
     b=42 if less else 30
@@ -266,8 +265,6 @@ def distribution(d):
     _ref(d,ax)
     ax.patch.set_visible(False)
     if near and len(groups)>=6:
-        ax.set_axisbelow(True)
-        ax.xaxis.grid(True,color="#D9E1E3",linewidth=.36)
         if not log:ticks(ax,"x",max(4,min(10,int(pw/36))))
     if mirror:
         ax.tick_params(axis="x",which="major",top=True,labeltop=True)
@@ -289,7 +286,6 @@ def distribution(d):
         col=COLORS[i%len(COLORS)] if len(groups)<=5 and not d.s.get("highlight") else BLUE
         if bold:
             col=OCHRE
-            _tint(p,b+top-rh,rh)
         if i and (len(groups)>5 or strips):_rule(p,b+top)
         y=top-(rh+extra[i])/2
         pos=b+top-6.8 if strips else b+y
@@ -304,16 +300,22 @@ def distribution(d):
                 p.text(w-5,pos-j*8.7,line,6.5,False,"right")
         ids=[r["row"] for r in d.groups[z["group"]]]
         if not vs:continue
-        a=y-(max(delta)+5)/2
-        if show:
-            peaks=set(z["modes"])
-            col=["#145B82" if v in peaks else "#96B3C1" for v in vs]
-        p.dots(ax,vs,[a+5+dy for dy in delta],ids,size=dia,color=col,alpha=.55 if dense else .94)
+        usebox=box and len(vs)>1
+        a=y-(max(delta)+5)/2-.075 if usebox else y-(max(delta)+5)/2
+        peaks=set(z.get("modes",[]))
+        for marked in [False,True]:
+            chosen=[j for j,x in enumerate(vs) if (x in peaks if show else bold)==marked]
+            shade=("#145B82" if marked else "#96B3C1") if show else col
+            p.dots(ax,[vs[j] for j in chosen],[a+(8 if usebox else 5)+delta[j] for j in chosen],[ids[j] for j in chosen],
+                   size=dia*(.8 if marked else 1.),shape="s" if marked else "o",color=shade,alpha=.55 if dense else .94)
         if means:
             if z["low"] is not None:p.line(ax,[z["low"],z["high"]],[a,a],ids,"interval",INK,1.4,zorder=4)
             p.dots(ax,[z["mean"]],[a],[ids],"mean",3.8,INK,"D",edgecolors="white",linewidths=.38,zorder=5)
             continue
-        if len(vs)>=5:
+        if usebox:
+            from boxes import render
+            render(p,ax,z,a,ids)
+        elif len(vs)>=5:
             p.line(ax,[z["q1"],z["q3"]],[a,a],ids,"IQR",INK,1.45,zorder=4)
         p.dots(ax,[z["median"]],[a],[ids],"median",3.8,INK,"D",edgecolors="white",linewidths=.38,zorder=5)
     return p
@@ -384,9 +386,6 @@ def intervals(d):
         guide.set_gid("reference-guide")
         d.extra["reference_line"]=dict(value=v,column_pt=w-5,x_pt=left+pw*(v-lo)/(hi-lo))
     else:_ref(d,a)
-    if not est and R:
-        a.set_axisbelow(True)
-        a.xaxis.grid(True,color="#D9E1E3",linewidth=.36)
     head=b+h+10
     p.text(5,head,title,6.5,True)
     if N and not compact:p.text(L+N,head,"n",6.5,True,"right")

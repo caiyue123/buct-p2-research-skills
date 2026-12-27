@@ -27,7 +27,6 @@ def translate(fig,d):
         v=text.get_text()
         if not v or v in keep:continue
         out=ZH.get(v,v)
-        out=out.replace("Shading by magnitude","颜色表示绝对值").replace("Pairwise n","逐对样本量")
         out=out.replace(" (thick)","（粗线）").replace(" (thin)","（细线）").replace("[log10 scale]","[常用对数轴]")
         out=out.replace("unit not reported","单位未注明").replace("Change (","变化量 (")
         if out.startswith("Mean, "):out="均值，"+out[6:]
@@ -49,20 +48,28 @@ def caption(d):
         return ("总体" if g=="Pooled" else "全体" if "group" not in s else d.name(g))+s.get("group_unit","")
     axis=axis_label(d).replace("unit not reported","单位未注明")
     if k=="dist":
-        pieces.append(f"每个圆点表示一条{axis}记录。相近的点只沿垂直方向错开，横向位置保留原值。菱形表示中位数。")
-        if any(z["n"]>=5 for z in values):pieces.append("有效观测不少于 5 个的组另画第 25 至第 75 百分位，按线性插值计算。")
-        if d.extra.get("mode_column"):pieces.append("出现重复测量值时，深色点表示众数，乘号后为该值出现的次数。")
+        pieces.append(f"上方各点表示一条{axis}记录。相近的点只沿垂直方向错开，横向位置保留原值。菱形表示中位数。")
+        if s.get("box"):pieces.append("有效观测不少于 2 个时，箱体两端为线性插值的第 25 和第 75 百分位，箱须延至距箱体不超过 1.5 倍四分位距的最远实测值。重合的边合并，须外观测均保留在点图中。")
+        elif any(z["n"]>=5 for z in values):pieces.append("有效观测不少于 5 个的组另画第 25 至第 75 百分位，按线性插值计算。")
+        if d.extra.get("mode_column"):pieces.append("出现重复测量值时，深色方点表示全部众数，乘号后为该值出现的次数。")
         if s.get("log"):pieces.append("横轴采用以 10 为底的对数刻度，统计量按原值计算。")
         if d.extra.get("overlap"):pieces.append("密集区域有叠点，以有效样本量为准。")
     elif k in ("mean","forest"):
-        pieces.append(f"各组{axis}使用共同数轴，便于比较估计值与区间宽度。")
+        pieces.append(f"各组{axis}使用共同数轴。")
         if k=="mean":
-            pieces.append(("圆点为单次观测，沿垂直方向错开。菱形为均值。" if s.get("raw") else "圆点为均值。")+err+"。样本不足两个时不画区间。")
+            pieces.append("上方各点为单次观测，沿垂直方向错开。菱形为均值。" if s.get("raw") else "圆点为均值。")
+            if d.method!="none":
+                pieces.append("线段表示"+err+"。")
+                if any(z["n"]<2 for z in values):pieces.append("样本不足两个时不画区间。")
+            if d.method=="ci95" and sum(z["low"] is not None for z in values)>1 and "重叠" not in s.get("limit",""):
+                pieces.append("区间是否重叠不能用来检验组间均值差。")
             if d.extra.get("overlap"):pieces.append("密集区域有叠点，以有效样本量为准。")
         else:pieces.append("点表示给定的估计值，"+("粗线" if s.get("outer_interval") else "线段")+"表示 "+s["interval"]+"。")
         if s.get("outer_interval"):pieces.append("细线表示 "+s["outer_interval"]+"。")
     elif k=="relation":
         pieces.append(("a 图显示" if s.get("summary_panel","group" in s) else "散点显示")+axis_label(d,"x")+" 与 "+axis+" 的完整观测。重合点可能遮挡。")
+        from legends import observed_ranges
+        pieces.append(observed_ranges(d))
         pieces.append("逐组列出相关系数，避免仅用合并值描述不同组的关系。" if "group" in s else "用散点核对相关方向与离群观测。")
         pieces.append("使用原始尺度的 "+("Pearson 相关系数。" if d.corr=="pearson" else "Spearman 秩相关系数，并列取平均秩。"))
         if d.extra.get("relation_panels"):
@@ -78,7 +85,8 @@ def caption(d):
         pieces.append(f"a 图连接同一单位的两次{axis}测量，共 {z['n']} 对，另有 {z['incomplete']} 个单位无法配对。")
         if d.extra.get("pair_rows"):pieces.append("按未舍入的差值降序排列，圆点为第一阶段，三角为第二阶段。")
         if s.get("technical"):pieces.append("先在每个单位和阶段内对技术重复取均值。")
-        pieces.append(f"b 图按{b}减{a}计算差值，完整配对等权，均值为 {f(z['mean'])}。"+("仅有一对，无法计算样本区间。" if z["n"]==1 else err+"。"))
+        spread=f"，样本标准差为 {f(z['sd'])}" if d.method=="none" and z.get("sd") is not None else ""
+        pieces.append(f"b 图按{b}减{a}计算差值，完整配对等权，均值为 {f(z['mean'])}{spread}。"+("仅有一对，无法计算样本区间。" if z["n"]==1 else err+"。"))
         if d.extra.get("wide_changes"):pieces.append("c 图在相同上下限内展开每对差值，菱形表示均值，虚线为零点。")
         if z["low"] is not None:pieces.append(f"范围为 {f(z['low'])} 至 {f(z['high'])}。")
         pieces.append(f"增加 {z['positive']} 对，减少 {z['negative']} 对，持平 {z['zero']} 对。")
@@ -109,7 +117,7 @@ def caption(d):
                 if times:info+="，在 "+"、".join(times)+" "+label
             pieces.append(info+"。")
     elif k=="matrix":
-        pieces.append("每对变量按共同非缺失行计算 "+d.corr.title()+" 相关。色深表示绝对值，数字表示方向与有效样本量。")
+        pieces.append("每对变量按共同非缺失行计算 "+d.corr.title()+" 相关。橙色至白色再至蓝色分别对应 −1、0 和 +1。每格印出系数与该对变量的有效数，灰格短横线表示无定义。")
         pairs=[z for z in values if z["feature"]!=z["other"] and z["r"] is not None]
         if pairs:
             z=max(pairs,key=lambda t:abs(t["r"]))
@@ -155,6 +163,6 @@ def caption(d):
     if s.get("peak_bins"):
         from histpeaks import caption as bin_caption
         pieces.append(bin_caption(d))
-    pieces.extend(s[key] for key in ("design","reason","limit") if s.get(key))
+    pieces.extend(s[key].strip().rstrip("。.")+"。" for key in ("design","reason","limit") if s.get(key))
     pieces.append("数据来自"+s.get("source",s["input"]).rstrip("。")+"。")
-    return "".join(pieces)+"\n"
+    return "".join(dict.fromkeys(pieces))+"\n"

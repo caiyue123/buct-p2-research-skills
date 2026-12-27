@@ -23,13 +23,63 @@ WHY={
 }
 
 def reason(d):
+    if "occupancy" in d.extra:
+        return ("原坐标保留数值间距，同批观测的计数格揭示重叠。横向分组不表示连续变化。" if d.s.get("lang")=="zh" else
+                "Preserve distances in the scatter and count the same records in a second view. Opacity alone cannot recover a local count.")
+    if d.kind=="profile":
+        import profiles
+        return profiles.rationale(d)
+    from comparisons import mode
+    if mode(d):
+        from study_text import rationale
+        return rationale(d)
+    if d.s.get("lang")=="zh":
+        return {
+            "sensitivity":"共用量程，便于区分组间差异和个别观测的影响。",
+            "dist":"点只沿垂直方向错开，同值频次和尾部读数都能回到原始量尺上核对。",
+            "mean":"在同一量尺上对照各组个体差异和均值。" if d.s.get("raw") else "在同一量尺上比较各组均值。",
+            "forest":"各行共用量程，便于对照点估计和区间端点。",
+            "rate":"每个比例旁列出分母，便于核对样本量不同的组。",
+            "relation":"散点保留了局部形状和极端观测，这些信息无法从单个相关系数读出。",
+            "pair":"连接同一单位的两次记录，保留被组均值掩盖的个体变化。",
+            "trend":"横向间隔表示实际时间，缺测处断开。",
+            "matrix":"色阶固定，直接标注带符号的系数，灰度下仍可读取数值。",
+            "hist":"各组使用相同箱界，便于对照形状与尾部频数。"
+        }[d.kind]
     if d.kind=="mean":
         if d.s.get("raw"):return "The common scale shows the distribution behind each mean."
         if d.method=="sd":return "The shared axis shows how the mean and spread vary across groups."
         if d.method=="none":return "A common axis allows direct comparison of the means."
     return WHY[d.kind]
 
+def observed_ranges(d):
+    from records import pair_extent
+    info=pair_extent(d)
+    zh=d.s.get("lang")=="zh"
+    def limits(key):
+        lo,hi=info[key]["minimum"],info[key]["maximum"]
+        a,b=(format(v,".4g") for v in (lo,hi))
+        if lo!=hi and a==b:a,b=str(lo),str(hi)
+        approx=("约 " if zh else "about ") if float(a)!=lo or float(b)!=hi else ""
+        unit=d.s.get("x_unit" if key=="x" else "unit","").strip()
+        from brief import _unknown
+        suffix=(" "+unit) if unit and not _unknown.search(unit) and unit.lower() not in ("unknown","unspecified","unreported") else ""
+        if lo==hi:return ("恒为 " if zh else "was constant at ")+approx+a+suffix
+        return ("范围为 " if zh else "ranged from ")+approx+a+(" 至 " if zh else " to ")+b+suffix
+    if zh:return "在全部有效观测对中，横轴观测值"+limits("x")+"，纵轴观测值"+limits("y")+"。"
+    return "Across complete pairs, x "+limits("x")+" and y "+limits("y")+"."
+
 def legend(d):
+    if "occupancy" in d.extra:
+        import occupancy
+        return occupancy.caption(d)
+    if d.kind=="profile":
+        import profiles
+        return profiles.caption(d)
+    from comparisons import mode
+    if mode(d):
+        from study_text import legend as study_legend
+        return study_legend(d)
     if d.kind=="sensitivity":
         import sensitivity
         return sensitivity.caption(d)
@@ -43,10 +93,11 @@ def legend(d):
     def axis(key="y"):
         text=axis_label(d,key)
         v=s.get(key+"label",s.get(key,""))
-        return text[0].lower()+text[1:] if len(v)>1 and v[:1].isupper() and v[1].islower() else text
+        return text[0].lower()+text[1:] if len(v)>1 and v[:1].isupper() and v[1:].islower() else text
     dig=s.get("digits",2)
     label=s.get("title",s.get("ylabel",s.get("y","Measurements")))
-    why=s.get("reason",reason(d))
+    # The default chart rationale belongs in the audit. Keep the author's explicit text.
+    why=s.get("reason","")
     m=lambda x:fmt(x,dig)
     def series(items):
         a=list(items)
@@ -70,11 +121,12 @@ def legend(d):
     method=METHOD[d.method]
     note=[]
     if k=="dist":
-        note.append(f"Dots show individual measurements of {axis()}. Diamonds mark medians.")
-        if any(z["n"]>=5 for z in st):note.append("Lines span the 25th to 75th percentiles (linear interpolation) for n ≥ 5.")
+        note.append(f"Each symbol above the summary shows one measurement of {axis()}. Only vertical positions are adjusted to reduce overlap. Diamonds mark medians.")
+        if s.get("box"):note.append("For n ≥ 2, boxes span the linearly interpolated 25th and 75th percentiles. Whiskers reach the most extreme observations within 1.5 interquartile ranges of the box. Coincident edges collapse. All values beyond the whiskers remain in the dot plot.")
+        elif any(z["n"]>=5 for z in st):note.append("Lines span the 25th to 75th percentiles (linear interpolation) for n ≥ 5.")
         if s.get("log"):note.append("The horizontal axis is logarithmic (base 10). Summaries use the original values.")
         if d.extra.get("overlap"):note.append("Dense stacks contain overlapping dots. Use n for sample sizes.")
-        if d.extra.get("mode_column"):note.append("Where measurements repeat, the darker dots identify modes. Each multiplier gives the frequency of the preceding value.")
+        if d.extra.get("mode_column"):note.append("Where measurements repeat, the dark squares identify all modes. Each multiplier gives the frequency of the preceding value.")
         zlist=[z for z in subset(st,"median") if z["n"]]
         if zlist:
             key="The median was " if len(zlist)==1 else ("Medians were " if len(zlist)==len(st) else "Selected medians were ")
@@ -86,12 +138,12 @@ def legend(d):
                     modes=series(names if len(set(names))==len(names) else map(str,z["modes"]))
                     note.append(f"For {named(z)}, {modes} occurred {z['frequency']} times"+(" each" if len(z["modes"])>1 else "")+".")
         if s.get("highlight"):
-            note.append("Bold labels identify "+series(named(z) for z in st if z["group"] in s["highlight"])+".")
+            note.append(("Bold labels" if s.get("modes") else "Squares and bold labels")+" identify "+series(named(z) for z in st if z["group"] in s["highlight"])+".")
     elif k in ("mean","forest"):
         field="estimate" if k=="forest" else "mean"
         method=s["interval"] if k=="forest" else method
         if s.get("raw"):
-            note.append(f"Dots show individual measurements of {axis()}. Stacking preserves every horizontal coordinate. Diamonds mark means.")
+            note.append(f"Individual observations of {axis()} are stacked above each group mean (diamond) without horizontal displacement.")
             if d.method!="none":note.append("Segments show "+method+".")
             if d.extra.get("overlap"):note.append("Dots overlap in dense groups. Use n for sample sizes.")
         elif k=="forest":
@@ -153,12 +205,14 @@ def legend(d):
                         "The line extends one "+("sample standard deviation" if d.method=="sd" else "standard error")+" on either side of the mean.")
         point=m(z["mean"])
         if z["low"] is not None:point+=" ["+m(z["low"])+", "+m(z["high"])+"]"
-        note.append(f"The mean change was {point}"+(" "+unit if unit else "")+".")
+        spread=" (sample SD "+m(z["sd"])+")" if d.method=="none" and z.get("sd") is not None else ""
+        note.append(f"The mean change was {point}"+(" "+unit if unit else "")+spread+".")
         note.append(f"Of {z['n']} complete pairs, {z['positive']} showed an increase, {z['negative']} a decrease and {z['zero']} no change.")
         if z["n"]<2:note.append("Too few pairs for a sample interval.")
     elif k=="relation":
         multi=s.get("summary_panel","group" in s)
         note.append(("a, " if multi else "")+"Points show "+axis()+" versus "+axis("x")+". "+("Symbols identify groups. " if "group" in s else "")+"Observations can overlap.")
+        note.append(observed_ranges(d))
         positions=d.extra.get("unique_coordinates")
         if positions is not None and positions<st[0]["n"]:
             note.append(f"{st[0]['n']} observations occupy {positions} distinct coordinate pairs.")
@@ -204,7 +258,7 @@ def legend(d):
         note.append("Bins include the left edge and exclude the right, except for the final bin which includes both. Scale is "+s.get("scale","percent")+" within group.")
         note.append("Sample counts are "+", ".join(v(next(z for z in st if z["group"]==g)) for g in d.order)+".")
     elif k=="matrix":
-        note.append(("Pearson correlations" if d.corr=="pearson" else "Spearman rank correlations")+" use complete records separately for each pair. Shading encodes absolute strength from 0 to 1. Numbers preserve sign and sample size.")
+        note.append(("Pearson correlations" if d.corr=="pearson" else "Spearman rank correlations")+" use complete records separately for each pair. The scale runs from −1 (orange) through 0 to +1 (blue). Each cell shows the coefficient and its own sample size. A grey cell with a dash indicates an undefined coefficient.")
         vals=[z for z in st if z["feature"]!=z["other"] and z["r"] is not None]
         if vals:
             z=max(vals,key=lambda z:abs(z["r"]))
@@ -215,6 +269,8 @@ def legend(d):
         if any(z["r"] is None for z in st):note.append("Dashes indicate undefined correlations.")
     if s.get("reference") is not None:note.append("The reference is "+str(s["reference"])+".")
     if d.method=="ci95" and any(z.get("low") is not None for z in st):note.append("Exact t coverage assumes normal sampling of "+("the differences." if k=="pair" else "each group."))
+    if k=="mean" and d.method=="ci95" and sum(z.get("low") is not None for z in st)>1 and "overlap" not in s.get("limit","").lower():
+        note.append("Overlap of these intervals does not test a difference between means.")
     exceptions=Counter(r["status"] for r in d.rows if r["status"]!="used")
     if exceptions:
         if k=="trend":
@@ -242,5 +298,5 @@ def legend(d):
         from histpeaks import caption as bin_caption
         note.append(bin_caption(d))
     note.extend([s.get("design",""),why,s.get("limit",""),"Source — "+s.get("source",s["input"]).rstrip(".")+"."])
-    body=" ".join(t.strip() for t in note if t.strip())
+    body=" ".join(dict.fromkeys(t.strip()+("" if t.strip().endswith((".","!","?","。")) else ".") for t in note if t.strip()))
     return "**"+label.rstrip(".")+".** "+body+"\n"

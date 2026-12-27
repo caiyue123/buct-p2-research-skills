@@ -16,7 +16,7 @@ def case_info(s,case):
     if "case_note" not in s:return s
     key=s["case_note"]
     need(string(key) and key in case and isinstance(case[key],str) and case[key].strip(),
-         "case_note must identify a non-empty text field in the current case")
+         'case_note must identify a non-empty text field in the current case. Use "case_note":"source" when case.json has source. For literal text use source instead of case_note.')
     text=" ".join(case[key].split())
     need(len(text)<=1500 and not re.search(r"<(?:/|[a-zA-Z]|[!?])[^>]*>",text) and "](" not in text,
          "Use a short plain-text case_note without markup")
@@ -39,7 +39,7 @@ def exact_options(original,s):
             for item,x in zip(a,b):check(item,x)
         elif isinstance(a,Decimal):
             need(a==Decimal(str(b)) and a.is_finite(),"JSON rounding changed a grouping threshold, cutoff, reference or boundary. Rescale the inputs")
-    for k in ("group","cutoff","reference","bins"):
+    for k in ("group","cutoff","reference","bins","schedule","window"):
         if k in s:check(original[k],s[k])
 
 def definition(s,columns,missing):
@@ -143,6 +143,10 @@ def accounts(d,derived,record):
         ids=[i for i,v in derived.items()if v==g]
         chosen=[i for i in ids if d.rows[i-1]["status"]=="used"]
         text=rule(d,c)+f"。分组原始行 {len(ids)} 条，分析采用 {len(chosen)} 条。"
-        record(d.name(g)+" · 组别 "+c,text,ids,chosen,level=g,code=c,tests=d.s["group"]["tests"])
+        zh=d.s.get("lang")=="zh"
+        if not zh:text=rule(d,c)+f". Of {len(ids)} rows in this group, {len(chosen)} entered the analysis."
+        record(d.name(g)+(" · 组别 " if zh else " · group ")+c,text,ids,chosen,level=g,code=c,tests=d.s["group"]["tests"])
     lost=[i for i,v in derived.items()if v is None]
-    if lost:record("分组条件缺失","至少一项未测，未把缺测判作不成立。",lost,unclassified=len(lost))
+    if lost:
+        if d.s.get("lang")=="zh":record("分组条件缺失","至少一项未测，未把缺测判作不成立。",lost,unclassified=len(lost))
+        else:record("Unknown group","At least one grouping condition is unknown. These records remain unclassified.",lost,unclassified=len(lost))

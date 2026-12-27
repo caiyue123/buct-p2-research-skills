@@ -5,7 +5,7 @@ from collections import Counter
 import numpy as np
 from matplotlib.lines import Line2D
 from matplotlib.patches import Rectangle
-from matplotlib.colors import LinearSegmentedColormap, to_hex
+
 from press import Plate,axis_label,measure,hide,bounds,ticks,INK,BLUE,OCHRE,GREEN,COLORS,SYMBOLS,MUTED,RULE,MM
 from groups import ERROR,stack,pack
 from records import fmt,need,short
@@ -345,47 +345,45 @@ def trend(d):
     return p
 
 def matrix(d):
+    import palette
     w=d.width
     names=[d.labels.get(z,z) for z in d.s["features"]]
     n=len(names)
     dec=d.s.get("digits",2)
     left=max(measure(t,6.5) for t in names)+11
-    cell=min((w-left-12)/n,(d.s.get("max_height_mm",170)*MM-60)/n,54)
-    need(cell>=max(21,measure(fmt(-.88,dec),6.5)+4),"Matrix too dense. Reduce precision, use wider layout or split")
+    cell=min((w-left-12)/n,(d.s.get("max_height_mm",170)*MM-75)/n,51)
+    need(cell>=max(21,max(measure(fmt(z["r"],dec),6.5) for z in d.stats)+4,
+                   measure("n="+str(len(d.rows)),5.5)+4),"Matrix too dense. Reduce precision, use wider layout or split")
     total=cell*n
     L=(w-total+left-8)/2
-    p=Plate(d,total+54)
-    a=p.axis(L,10,total,total)
+    p=Plate(d,total+71)
+    a=p.axis(L,29,total,total)
     a.set(xlim=(0,n),ylim=(n,0))
     a.axis("off")
-    # Single-hue strength scale. Signs and exact n are printed, including for grayscale.
-    cm=LinearSegmentedColormap.from_list("strength",["#F2F6F8","#B6D6DF","#4789A3","#114059"])
     head="Pearson r" if d.corr=="pearson" else "Spearman ρ"
-    p.text(w/2,total+43,head+"    |    Shading by magnitude (0–1)    |    Pairwise n",6.5,True,"center")
+    title="逐对有效样本量 n" if d.s.get("lang")=="zh" else "n = complete pairs"
+    p.text(w/2,p.h-9,head+"     "+title,7,True,"center")
     cells=[]
     for i,t in enumerate(names):
-        p.text(L-5,10+total-cell*(i+.5),t,6.5,False,"right")
+        p.text(L-5,29+total-cell*(i+.5),t,6.5,False,"right")
         need(measure(t,6.5)<cell-1,"Shorten column labels with labels")
-        p.text(L+(i+.5)*cell,total+23,t,6.5,False,"center")
+        p.text(L+(i+.5)*cell,total+39,t,6.5,False,"center")
         for j in range(n):
             z=d.stats[i*n+j]
             r=z["r"]
-            color=to_hex(cm(abs(float(r)))) if r is not None else "#e3e3e3"
-            rgb=np.array(mpl_rgb(color))
-            lum=np.dot(np.where(rgb<=.04045,rgb/12.92,((rgb+.055)/1.055)**2.4),[.2126,.7152,.0722])
-            fg="white" if lum<.18 else "black"
+            color=palette.scale(r)
+            fg,ratio=palette.contrast(color)
             patch=Rectangle((j,i),1,1,facecolor=color,edgecolor="white",linewidth=.8)
             patch.set_gid(f"cell-{i}-{j}")
             a.add_patch(patch)
             cells.append(dict(gid=patch.get_gid(),row=i,col=j,fill=color,text=fmt(r,dec),
-                              box=[L+j*cell,44+i*cell,L+(j+1)*cell,44+(i+1)*cell],**z))
+                              box=[L+j*cell,42+i*cell,L+(j+1)*cell,42+(i+1)*cell],text_colour=fg,contrast=ratio,**z))
             a.text(j+.5,i+.5-4.2/cell,fmt(r,dec),ha="center",va="center",fontsize=6.5,color=fg)
             a.text(j+.5,i+.5+4.2/cell,"n="+str(z["n"]),ha="center",va="center",fontsize=5.5,color=fg)
     d.extra["cells"]=cells
+    width=min(w-24,max(92,min(162,total*.81)))
+    palette.key(p,(w-width)/2,14,width)
     return p
-
-def mpl_rgb(hexcolor):
-    return [int(hexcolor[i:i+2],16)/255 for i in (1,3,5)]
 
 def histogram(d):
     if d.s.get("peak_bins"):

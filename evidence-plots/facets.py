@@ -66,8 +66,6 @@ def series(d):
         ax.set(xlim=(low,high),ylim=hi_y,ylabel=ytext)
         ax.set_xticks(ts,times)
         ticks(ax,"y",4)
-        ax.set_axisbelow(True)
-        ax.yaxis.grid(True,color="#D7E0E4",linewidth=.35)
         known={r["x"]:r for r in d.groups[g]}
         good=[r for r in known.values() if r["y"] is not None]
         title=y+h+12
@@ -99,7 +97,7 @@ def series(d):
                 # The strip identifies a missing sample, not a duration or imputed value.
                 ax.add_patch(Rectangle(((steps[j]-dx)/aw,0),2*dx/aw,1,
                     transform=ax.transAxes,facecolor="#E8EDF0",edgecolor="none",zorder=-1))
-            p.text(x,y-19,val,6.1,not available,"center",color=INK if available else "#843C11")
+            p.text(x,y-19,val,6.1,not available,"center",color=INK)
         p.dots(ax,[r["x"]for r in good],[r["y"]for r in good],[r["row"]for r in good],size=4.35,
                color=COLORS[i],shape=SYMBOLS[i],edgecolors="white",linewidths=.37)
     if margin:p.text(w/2,7,"NA = missing reading       No row = absent record",6.25,False,"center",color=MUTED)
@@ -171,8 +169,6 @@ def related(d):
         label_y=top+heading-6
         ax=p.axis(left+indent,b,aw,bh,chr(97+j))
         ax.set(xlim=(lowx,highx),ylim=(lowy,highy),xlabel=xlab,ylabel=ylab)
-        ax.set_axisbelow(True)
-        ax.yaxis.grid(True,color="#D9E1E3",linewidth=.36)
         ticks(ax,"x",5 if nc==2 else 4)
         ticks(ax,"y",5)
         p.text(left+5,label_y,chr(97+j),8,True)

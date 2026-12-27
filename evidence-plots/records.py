@@ -20,7 +20,9 @@ def digest(p):
 
 def unique(pairs):
     d = dict(pairs)
-    need(len(d)==len(pairs), "Duplicate option in JSON")
+    if len(d)!=len(pairs):
+        repeated=[k for k,v in Counter(k for k,_ in pairs).items() if v>1]
+        raise ValueError("Duplicate JSON key(s) "+repr(repeated)+". Keep each key once. table selects a data source, not a CSV output.")
     return d
 
 def read(p):
@@ -155,11 +157,38 @@ def median_placement(rows,s):
         return True
     return fits
 
+def keeps_boundaries(rows,k,s,dec):
+    """A printed number must not make a non-perfect relation look perfect,
+    an incomplete rate look complete, or an interval appear to touch a reference.
+    Allow roundoff from arithmetic on a truly perfect correlation.
+    """
+    if k in ("matrix","sensitivity","relation"):
+        for z in rows:
+            # The dedicated sensitivity plot formats its range separately with endpoint().
+            for fld in ("r","loo_min","loo_max"):
+                v=z.get(fld)
+                if v is not None and 1-abs(v)>1e-12 and abs(float(fmt(v,dec)))>=1:return False
+    if k=="rate":
+        for z in rows:
+            if z["n"] and 0<z["hits"]<z["n"] and not 0<float(fmt(z["pct"],dec))<100:return False
+    if s.get("reference") is not None and k in ("forest","mean","dist"):
+        ref=Decimal(str(s["reference"]))
+        for z in rows:
+            for fld in ("estimate","low","high","outer_low","outer_high","mean","median"):
+                v=z.get(fld)
+                if v is None:continue
+                if Decimal(str(v)).compare(ref)!=Decimal(fmt(v,dec)).compare(ref):return False
+    return True
+
 def display_digits(rows,k,s):
     """Preserve ordered, visibly different groups and nonzero interval lengths when possible."""
-    default=s.get("digits",1 if k=="rate" else 3 if k=="sensitivity" or k=="relation" and not s.get("marginals") else 2)
+    default=s.get("digits",1 if k=="rate" else 3 if k in ("sensitivity","profile") or k=="relation" and not s.get("marginals") else 2)
     if k=="pair" and "digits" not in s and 0<abs(rows[0]["mean"])<1:default=3
     key={"mean":"mean","dist":"median","pair":"mean","rate":"pct","forest":"estimate","relation":"r"}.get(k)
+    if k in ("matrix","sensitivity"):
+        for dec in range(default,default+1 if "digits" in s else 8):
+            if keeps_boundaries(rows,k,s,dec):return dec,False
+        return default,True
     if not key:return default,False
     centers=sorted({z[key] for z in rows if z[key] is not None})
     pairs=list(zip(centers,centers[1:])) if k!="forest" else []
@@ -171,15 +200,7 @@ def display_digits(rows,k,s):
         if z.get("low") is not None:pairs.extend([(z["low"],z[key]),(z[key],z["high"])])
     pairs=[(a,b) for a,b in pairs if a<b and not math.isclose(a,b,rel_tol=1e-10,abs_tol=1e-20)]
     def faithful(dec):
-        if not s.get("reference_column"):return True
-        # The header prints the exact reference. Compare every displayed value to that header.
-        v=Decimal(str(s["reference"]))
-        for r in rows:
-            for field in ("estimate","low","high"):
-                exact=Decimal(str(r[field]))
-                rounded=Decimal(fmt(r[field],dec))
-                if exact.compare(v)!=rounded.compare(v):return False
-        return True
+        return keeps_boundaries(rows,k,s,dec)
     placement=median_placement(rows,s) if k=="dist" else lambda digits: True
     fallback=None
     for dec in range(default,default+1 if "digits" in s else 8):
@@ -213,6 +234,20 @@ def criterion(d):
     sign={"<=":"≤",">=":"≥"}.get(op,op)
     return " ".join([s.get("ylabel",s["y"]),sign,str(s["cutoff"]["value"]),s["unit"]]).strip()
 
+def critical95(df):
+    """Two-sided 95% t critical value. Check inversion in the smaller tail."""
+    from scipy.special import stdtrit,stdtr
+    x=float(stdtrit(df,.975))
+    need(math.isfinite(x) and x>0,"Undefined t quantile")
+    def residual(t):return float(stdtr(df,-t))-.025
+    # Some library versions return an inaccurate inverse for selected df.
+    # Refine only when needed. Never round coefficients or endpoints to match.
+    if abs(residual(x))>5e-16:
+        from scipy.optimize import brentq
+        x=float(brentq(residual,0.,max(16.,2*x),xtol=2e-15,rtol=1e-15))
+    need(abs(residual(x))<5e-14,"Recheck t quantile and degrees of freedom")
+    return x
+
 def span(values,method,center=None):
     n=len(values)
     if not n:return dict(n=0,mean=None,low=None,high=None,sd=None)
@@ -221,8 +256,7 @@ def span(values,method,center=None):
     h=None
     if n>=2:
         if method=="ci95":
-            from scipy.special import stdtrit
-            h=float(stdtrit(n-1,.975))*sd/math.sqrt(n)
+            h=critical95(n-1)*sd/math.sqrt(n)
         elif method=="sd":h=sd
         elif method=="se":h=sd/math.sqrt(n)
     return dict(n=n,mean=m,low=m-h if h is not None else None,high=m+h if h is not None else None,sd=sd)
@@ -238,6 +272,17 @@ def distribution(vals):
                 modes=sorted(x for x in counts if counts[x]==f) if f>1 else [],
                 minimum=min(vals),maximum=max(vals))
 
+def pair_extent(d):
+    """Original marginal ranges on the joint sample, before any ranks or bins."""
+    rows=[r for r in d.rows if r["status"]=="used"]
+    need(d.kind=="relation" and rows and len(rows)==d.stats[0]["n"],"Recheck complete pairs for axis ranges")
+    bounds={"n":len(rows)}
+    for key in ("x","y"):
+        lo=min(r[key] for r in rows)
+        hi=max(r[key] for r in rows)
+        bounds[key]=dict(minimum=lo,maximum=hi,at_minimum=sum(r[key]==lo for r in rows),at_maximum=sum(r[key]==hi for r in rows))
+    return bounds
+
 def association(rows,method):
     import numpy as np
     xs=[r["x"] for r in rows]
@@ -247,7 +292,8 @@ def association(rows,method):
         if method=="spearman":
             from scipy.stats import rankdata
             xs,ys=rankdata(xs),rankdata(ys)
-        value=float(np.corrcoef(xs,ys)[0,1])
+        # Nonconstant identical vectors have exactly unit correlation.
+        value=1. if np.array_equal(xs,ys) else float(np.corrcoef(xs,ys)[0,1])
         need(math.isfinite(value),"Unstable correlation scale")
     return dict(n=len(rows),r=value)
 
@@ -263,12 +309,12 @@ class Data:
     def __init__(self,s,root):
         self.s=s
         self.kind=k=s.get("kind","dist")
-        need(k in ("dist","mean","pair","relation","trend","forest","matrix","hist","rate","sensitivity"),"Unknown kind "+str(k))
-        self.unit=s.get("unit","unit not reported")
+        need(k in ("dist","mean","pair","relation","trend","forest","matrix","hist","rate","sensitivity","contrast","profile"),"Unknown kind "+str(k))
+        self.unit=s.get("unit","单位未注明" if s.get("lang")=="zh" else "unit not reported")
         self.method=s.get("error","ci95" if k=="mean" else "none")
         need(self.method in ("ci95","sd","se","none"),"error must be ci95, sd, se or none")
         if self.method!="none":
-            need(k in ("pair","mean"),"error is only for pair/mean")
+            need(k in ("pair","mean","contrast"),"error is only for pair/mean/contrast")
             if self.method in ("ci95","se"):
                 need(s.get("independent") is True,"Confirm independent sampling units for SE or t intervals")
         self.corr=s.get("corr","pearson")
@@ -281,9 +327,15 @@ class Data:
         key=arr(s.get("key",[]))
         need(key or s.get("row_key") is True,"Set key to a unique column / list, or explicitly use row_key:true for physical row numbers")
         missing={str(x).strip() for x in s.get("missing",["","NA","N/A"])}
+        from brief import column_codes,masked
+        extra_codes=column_codes(s,self.raw[0])
         def blank(v):return v is None or v.strip() in missing
         need("y" in s or k=="matrix","Choose a y column")
         roles=["y"]
+        if k=="profile":
+            import profiles
+            profiles.validate(s)
+            roles=profiles.fields(s)
         if k in ("relation","trend","sensitivity"): roles+=["x"]
         if k=="pair": roles+=["before"] if "before" in s else ["stage","subject"]
         if k=="forest":roles+=["low","high"]+(["outer_low","outer_high"] if "outer_low" in s or "outer_high" in s else [])
@@ -303,8 +355,11 @@ class Data:
             threshold=Decimal(str(spec["value"]))
             meets={"<":lt,"<=":le,">":gt,">=":ge}[spec["op"]]
         elif k=="rate":
-            need("success" in s and "failure" in s and str(s["success"])!=str(s["failure"]),"Set distinct success/failure codes")
+            need(all(type(s.get(a)) in (str,int,float) and str(s[a]).strip() for a in ("success","failure")) and str(s["success"])!=str(s["failure"]),
+                 "Set distinct success/failure codes. Use event_code for the requested numerator and other_code for the other eligible outcome.")
             need(not any(blank(str(s[key])) for key in ("success","failure")),"Outcome codes must be distinct from missing codes")
+            need(not any(str(s[key]).strip() in extra_codes.get(s["y"],()) for key in ("success","failure")),
+                 "Outcome codes must differ from missing_by for the response")
         if k=="forest":need("group" in s and s.get("interval"),"Supply group and interval definition")
         if k=="pair":need("group" not in s,"Use stage+subject for long pairs, or before+y for wide")
         if k=="matrix":
@@ -317,13 +372,43 @@ class Data:
         if derived and "group_label" not in s:
             self.s=s=dict(s,group_label="组别" if s.get("lang")=="zh" else "Group")
         cols=key+[s[a] for a in roles]+[s[a] for a in ("group","count","section") if a in s and not (a=="group" and derived)]+s.get("features",[])
-        need(set(cols)<=self.raw[0].keys(),"Unknown column(s) "+str(set(cols)-self.raw[0].keys()))
+        need(all(isinstance(v,str) and v.strip() for v in cols),"Each input field must be an exact, nonempty column name. Use scan to inspect the header.")
+        unknown=sorted(set(cols)-self.raw[0].keys())
+        if unknown:
+            # Quote the header as data. Never assign a field based on a similar spelling.
+            fields=list(self.raw[0])
+            names=json.dumps(fields[:30],ensure_ascii=False)
+            if len(fields)>30 or len(names)>420:names=names[:420]+" ... (scan for the full header)"
+            raise ValueError("Unknown column(s) "+json.dumps(unknown,ensure_ascii=False)[:200]+
+                ". Actual input columns "+names+". Match key, x, y and group to the dictionary. "+
+                "Use display names in xlabel, ylabel or group_label. columns lists output statistics, e.g. group for a grouping field.")
+        # An explicit group-free correlation table cannot identify two copies of
+        # the same sample. Only collapse a *complete* constant column, never an
+        # inferred subset. Repeat the test on every new dataset.
+        self.constant_group=None
+        requested=s.get("columns")
+        if isinstance(requested,dict):requested=list(requested.values())
+        if (k=="relation" and isinstance(s.get("group"),str) and isinstance(requested,list)
+            and requested and "group" not in requested and not any(field in s for field in
+            ("order","labels","marginals","facets","summary_panel","leave_one_out","left_title","right_title","italic_labels"))):
+            field=s["group"]
+            levels={masked(r,extra_codes)[field] for r in self.raw}
+            if len(levels)==1 and not blank(next(iter(levels))):
+                self.constant_group=dict(column=field,value=next(iter(levels)))
+                self.s=s={a:b for a,b in s.items() if a not in ("group","group_label","group_unit")}
+            else:
+                need(False,"Grouped correlations require 'group' in columns. For one overall estimate omit group after checking the intended sample and missing group codes.")
+        if s.get("density"):
+            from occupancy import allowed
+            need(allowed(s) and "summary_panel" not in s,
+                 "density:true is for one ungrouped linear x,y sample. Check group, summary_panel, facets and log options.")
         self.groups=defaultdict(list)
         self.rows=[]
         self.ids=set()
         seen=set()
         allgroups=set()
         for i,row in enumerate(self.raw,1):
+            row=masked(row,extra_codes)
             ident=[row[x] for x in key] or [str(i)]
             need(not any(blank(v) for v in ident),f"Empty key at record {i}")
             uid=json.dumps(ident,ensure_ascii=False,separators=(",",":"))
@@ -377,7 +462,9 @@ class Data:
         self.extra={}
         self.summarize()
         need(self.stats,"No analyzable rows")
-        digits,collision=display_digits(self.stats,k,s)
+        import comparisons
+        if s.get("leave_one_out"):comparisons.influence(self)
+        digits,collision=comparisons.precision(self) if k=="contrast" or s.get("leave_one_out") else display_digits(self.stats,k,s)
         self.s=dict(s,digits=digits)
         self.fixed_digits="digits" in s
         self.extra.update(display_digits=digits,rounding_review=collision)
@@ -390,6 +477,12 @@ class Data:
         if k=="sensitivity":
             from sensitivity import summarize
             return summarize(self)
+        if k=="profile":
+            import profiles
+            return profiles.describe(self)
+        if k=="contrast":
+            import comparisons
+            return comparisons.contrast(self)
         if k=="pair":return self.paired()
         if k=="matrix":
             # Mirror the same pairwise calculation exactly. Reversing x and y and computing
@@ -428,7 +521,11 @@ class Data:
         for g in self.order:
             rr=self.groups[g]
             yy=[r["y"] for r in rr if r["y"] is not None]
-            if k=="dist":st=distribution(yy)
+            if k=="dist":
+                st=distribution(yy)
+                if s.get("box"):
+                    from boxes import calculate
+                    st.update(calculate(yy,st))
             elif k=="mean":st=span(yy,self.method)
             elif k=="relation":
                 st=association(rr,self.corr)

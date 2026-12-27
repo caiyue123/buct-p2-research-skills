@@ -47,7 +47,7 @@ def measure(t,size=7,bold=False,style="normal"):
 def axis_label(d,which="y"):
     x=which=="x"
     label=d.s.get(which+"label",d.s.get(which,"Value"))
-    unit=d.s.get("x_unit","unit not reported") if x else d.unit
+    unit=d.s.get("x_unit","单位未注明" if d.s.get("lang")=="zh" else "unit not reported") if x else d.unit
     return label+(" ("+str(unit)+")" if unit else "")
 
 def bounds(values,pad=.065,include=None):
@@ -129,10 +129,12 @@ class Plate:
     def export(self,out):
         d=self.d
         f=self.fig
-        if d.s.get("lang")=="zh":
+        if d.s.get("lang")=="zh" and not d.extra.get("study"):
             import language
             language.translate(f,d)
         f.canvas.draw()
+        import axes_text
+        axis_goals=axes_text.register(self)
         dims=np.array([self.w,self.h,self.w,self.h])
         rects=np.array([ax.get_position().extents*dims for ax in self.axes])
         if len(self.axes)>1:
@@ -155,6 +157,7 @@ class Plate:
         for i,ax in enumerate(self.axes):
             dims={"sensitivity":"xy","trend":"xy","hist":"xy","matrix":"","pair":"x" if d.extra.get("pair_rows") else "y",
                   "relation":"xy" if i==0 or d.extra.get("relation_panels") else "x"}.get(d.kind,"x")
+            if hasattr(ax,"_numeric"):dims=ax._numeric
             for dim in dims:
                 j=-1 if d.kind=="hist" and dim=="x" else i
                 x0,y0,x1,y1=rects[j]
@@ -169,6 +172,8 @@ class Plate:
             if not val.strip() or "\n" in val:continue
             gid="readout-"+str(len(labels)+1)
             t.set_gid(gid)
+            if hasattr(t,"_read_from"):
+                d.extra.setdefault("study_labels",{})[gid]=t._read_from
             x,y=t.get_position()
             labels.append(dict(id=gid,text=val,x=x*self.w,y=(1-y)*self.h,
                                anchor=t.get_horizontalalignment(),pt=t.get_fontsize()))
@@ -202,20 +207,33 @@ class Plate:
                                   x=float(a),y=float(b),page_x=float(xx),page_y=float(self.h-yy),
                                   **direct,**({"omitted_row":omitted[i] if omitted else None} if d.kind=="sensitivity" else {}),
                                   symbol=symbol,size_pt=size,color=mpl.colors.to_hex(color),opacity=float(color[3])))
-        table(out/"marks.csv",marks)
+        table(out/"marks.csv",marks,None if marks else
+              "layer element panel geometry role source_rows x y page_x page_y symbol size_pt color opacity".split())
+        if d.kind=="matrix":
+            import palette
+            table(out/"cells.csv",palette.cell_table(d))
         d.extra["registered_vertices"]=len(marks)
         d.extra["height_mm"]=self.h/MM
-        dpi=d.s.get("dpi",450)
+        dpi=d.s.get("dpi",600)
         need(isinstance(dpi,int) and 300<=dpi<=1200,"Use 300–1200 dpi")
         with warnings.catch_warnings():
             warnings.filterwarnings("error",message="Glyph .* missing.*")
             f.savefig(out/"figure.pdf",metadata={"CreationDate":None,"ModDate":None})
             f.savefig(out/"figure.svg",metadata={"Date":None})
+            # Match the spaces used by the vector and print backends. Browsers
+            # otherwise collapse runs of spaces in editable SVG text.
+            svg=out/"figure.svg"
+            raw=svg.read_text("utf8")
+            if 'xml:space="preserve"' not in raw:
+                raw=raw.replace('<text ','<text xml:space="preserve" ')
+                svg.write_text(raw,encoding="utf8",newline="\n")
             f.savefig(out/"figure.png",dpi=dpi)
             if d.s.get("tiff"):f.savefig(out/"figure.tiff",dpi=dpi,pil_kwargs={"compression":"tiff_lzw"})
+        axes_text.collect(out,d,axis_goals)
         plt.close(f)
         from PIL import Image
         with Image.open(out/"figure.png") as im:
             im.thumbnail((round(self.w*2.5),round(self.h*2.5)),Image.Resampling.LANCZOS)
             im.convert("RGB").save(out/"preview.png")
-            im.convert("L").save(out/"gray.png")
+            import palette
+            palette.render(im,out)
